@@ -143,10 +143,31 @@ int main(int argc, char **argv) {
             require(rewritten.cost() <= circuit.cost(), "matrix suite rewrite increased cost");
             require(depth_profile(rewritten).depth <= profile.depth,
                     "matrix suite rewrite increased depth");
-            auto completable = synthesize_completable(rows, inputs, lower, 2, 1);
-            completable.verify(rows);
-            require(depth_profile(completable).depth <= lower,
-                    "matrix suite completable greedy exceeded the row-weight depth bound: " +
+            RolloutOptions ro;
+            ro.max_depth = lower;
+            ro.max_rollouts = 1;
+            ro.beam_width = 1;
+            ro.branch_width = 1;
+            ro.seed = 1;
+            auto rolled = synthesize_rollout(rows, inputs, ro);
+            require(rolled.status == "verified",
+                    "matrix suite rollout failed: " + item.name);
+            rolled.circuit.verify(rows);
+            require(depth_profile(rolled.circuit).depth <= lower,
+                    "matrix suite rollout exceeded the row-weight depth bound: " +
+                        item.name);
+            DxsetsOptions dxo;
+            dxo.max_depth = lower;
+            dxo.restarts = 1;
+            dxo.nstart = 1;
+            dxo.policy = "uber";
+            dxo.greedy_residual = true;
+            auto dxs = synthesize_dxsets(rows, inputs, dxo);
+            require(dxs.status == "verified",
+                    "matrix suite dxsets failed: " + item.name);
+            dxs.best.verify(rows);
+            require(depth_profile(dxs.best).depth <= lower,
+                    "matrix suite dxsets exceeded the row-weight depth bound: " +
                         item.name);
         }
         std::cout << "matrix suite (" << manifest.stem().string() << "): " << cases.size()

@@ -1,9 +1,9 @@
 #include "xd/experiments.hpp"
-#include "xd/search.hpp"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -112,6 +112,18 @@ std::string share_label(int share, bool depth_aware) {
         label += "-depth";
     return label;
 }
+
+std::size_t completion_round_limit(std::size_t outputs, int max_depth) {
+    require(max_depth >= 0, "negative completion depth");
+    if (outputs == 0) return 0;
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    const std::size_t tree_nodes =
+        max_depth >= std::numeric_limits<std::size_t>::digits - 1
+            ? maximum
+            : (std::size_t{1} << (max_depth + 1)) - 1;
+    if (tree_nodes > maximum / outputs) return maximum;
+    return outputs * tree_nodes;
+}
 } // namespace
 
 std::vector<Circuit> collect_circuits(const Json &value) {
@@ -127,10 +139,13 @@ Json merge_results(const std::vector<std::string> &paths) {
     require(!paths.empty(), "merge requires a base result");
     const auto base = Json::read(paths[0]);
     require(base.has("target_masks") && base.has("depth_limit"),
-            "merge base must be a bounded result with target_masks and depth_limit");
+            "merge base must have target_masks and depth_limit");
     const auto rows = json_to_masks(base["target_masks"]);
     const int depth_limit = base["depth_limit"].int32();
     require(depth_limit >= 0, "merge base depth limit must be nonnegative");
+    const int base_inputs = base.has("inputs") ? base["inputs"].int32() : 0;
+    if (base.has("inputs"))
+        require(base_inputs > 0, "merge base inputs must be positive");
 
     Circuit best;
     bool found = false;
@@ -143,6 +158,10 @@ Json merge_results(const std::vector<std::string> &paths) {
         for (const auto &circuit : collect_circuits(data)) {
             if (!seen.insert(circuit.json().dump(-1)).second) {
                 ++skipped;  // duplicate circuit
+                continue;
+            }
+            if (base_inputs > 0 && circuit.inputs != base_inputs) {
+                ++skipped;  // wrong input width
                 continue;
             }
             try {
@@ -169,24 +188,36 @@ Json merge_results(const std::vector<std::string> &paths) {
     }
     require(found, "merge found no verified circuit within the depth limit");
 
+    const int inputs = base_inputs > 0 ? base_inputs : best.inputs;
+    require(inputs > 0, "merged input count must be positive");
     auto incumbent_files = Json::array();
     for (const auto &path : paths) incumbent_files.arr.emplace_back(path);
-    auto out = base;
     const auto profile = depth_profile(best);
-    out["status"] = "verified";
-    out["cost"] = best.cost();
-    out["depth"] = profile.depth;
-    out["max_fanout"] = profile.max_fanout;
-    out["output_depth"] = Json::array();
-    for (auto value : profile.output_depth) out["output_depth"].arr.emplace_back(value);
-    out["circuit"] = best.json();
-    out["published_candidates"] = std::uint64_t(published);
-    out["incumbents_used"] = std::uint64_t(used);
-    out["incumbents_skipped"] = std::uint64_t(skipped);
-    out["rewrite_trials_used"] = std::uint64_t(0);
-    out["best_source"] = best_source;
-    out["incumbent_files"] = incumbent_files;
-    return out;
+    auto depths = Json::array();
+    for (auto value : profile.output_depth) depths.arr.emplace_back(value);
+    auto entry = candidate("merged", best, "MERGED_RESULT", -1, false);
+    return Json::object({{"status", "verified"},
+                         {"method", "MERGED_RESULT"},
+                         {"scope", "fixed-input-to-fixed-output XOR network"},
+                         {"source", base.has("source") ? base["source"] : Json(paths[0])},
+                         {"inputs", inputs},
+                         {"outputs", int(rows.size())},
+                         {"depth_limit", depth_limit},
+                         {"depth_lower_bound", depth_lower_bound(rows)},
+                         {"target_masks", masks_to_json(rows)},
+                         {"cost", best.cost()},
+                         {"depth", profile.depth},
+                         {"max_fanout", profile.max_fanout},
+                         {"output_depth", depths},
+                         {"circuit", best.json()},
+                         {"best_source", best_source},
+                         {"incumbent_files", incumbent_files},
+                         {"published_candidates", std::uint64_t(published)},
+                         {"incumbents_used", std::uint64_t(used)},
+                         {"incumbents_skipped", std::uint64_t(skipped)},
+                         {"candidates", Json::array({entry})},
+                         {"note", "Depth is a hard output constraint; verified results are "
+                                  "heuristic upper bounds."}});
 }
 
 BitRows read_matrix(const std::string &path, int &inputs) {
@@ -283,13 +314,11 @@ Json frontier(const BitRows &rows, int inputs, const Json &source, const Options
     return result;
 }
 
-Json bounded_result(const BitRows &rows, int inputs, const Json &source,
-                    const BoundedScheduleOptions &options) {
-    auto search = synthesize_bounded(rows, inputs, options);
-    auto incumbent_files = Json::array();
-    for (const auto &path : options.incumbent_paths) incumbent_files.arr.emplace_back(path);
+Json rollout_result(const BitRows &rows, int inputs, const Json &source,
+                    const RolloutOptions &options) {
+    auto search = synthesize_rollout(rows, inputs, options);
     auto result = Json::object({{"status", search.status},
-                                {"method", "DEPTH_BOUNDED_XSET_BEAM"},
+                                {"method", "DEPTH_BOUNDED_ROLLOUT"},
                                 {"scope", "fixed-input-to-fixed-output XOR network"},
                                 {"source", source},
                                 {"inputs", inputs},
@@ -299,40 +328,34 @@ Json bounded_result(const BitRows &rows, int inputs, const Json &source,
                                 {"depth_lower_bound", search.depth_lower_bound},
                                 {"beam_width", options.beam_width},
                                 {"branch_width", options.branch_width},
-                                {"max_representations", options.max_representations},
-                                {"restarts", options.restarts},
-                                {"greedy_restarts", options.greedy_restarts},
-                                {"greedy_mwsq", options.greedy_mwsq},
-                                {"lookahead_width", options.lookahead_width},
-                                {"lookahead_depth", options.lookahead_depth},
-                                {"residual_pairs", options.residual_pairs},
-                                {"residual_targets", options.residual_targets},
-                                {"allow_empty_toggle", options.allow_empty_toggle},
+                                {"max_rollouts", options.max_rollouts},
                                 {"rewrite_trials", options.rewrite_trials},
-                                {"threads", options.threads},
-                                {"max_states", std::uint64_t(options.max_states)},
-                                {"round_limit", std::uint64_t(search.round_limit)},
                                 {"seed", std::uint64_t(options.seed)},
                                 {"timeout_seconds", options.timeout_seconds},
                                 {"explored_states", std::uint64_t(search.explored_states)},
                                 {"max_rounds", std::uint64_t(search.max_rounds)},
-                                {"pruned_depth", std::uint64_t(search.pruned_depth)},
-                                {"pruned_bound", std::uint64_t(search.pruned_bound)},
-                                {"toggle_candidates", std::uint64_t(search.toggle_candidates)},
-                                {"bridge_candidates", std::uint64_t(search.bridge_candidates)},
-                                {"diversity_buckets", std::uint64_t(search.diversity_buckets)},
                                 {"published_candidates", std::uint64_t(search.published_candidates)},
-                                {"incumbents_used", std::uint64_t(search.incumbents_used)},
-                                {"incumbents_skipped", std::uint64_t(search.incumbents_skipped)},
                                 {"rewrite_trials_used", std::uint64_t(search.rewrite_trials_used)},
                                 {"best_source", search.best_source},
-                                {"incumbent_files", incumbent_files},
+                                {"rollouts_attempted", search.rollout_attempts},
+                                {"rollout_stop", search.rollout_stop},
+                                {"verified_count_by_depth", Json::array()},
+                                {"min_cost_by_depth", Json::array()},
+                                {"depth_witnesses", Json::object()},
                                 {"cost", Json()},
                                 {"note", "Depth is a hard output constraint; verified results are "
                                          "heuristic upper bounds."}});
+    for (int depth = 0; depth <= options.max_depth; ++depth) {
+        result["verified_count_by_depth"].arr.emplace_back(search.verified_by_depth[depth]);
+        auto found = search.best_by_depth.find(depth);
+        result["min_cost_by_depth"].arr.emplace_back(found == search.best_by_depth.end()
+                                                      ? Json() : Json(found->second.cost()));
+        if (found != search.best_by_depth.end())
+            result["depth_witnesses"][std::to_string(depth)] = found->second.json();
+    }
     if (search.status == "verified") {
         auto profile = depth_profile(search.circuit);
-        require(profile.depth <= options.max_depth, "bounded result exceeds depth limit");
+        require(profile.depth <= options.max_depth, "rollout result exceeds depth limit");
         search.circuit.verify(rows);
         result["cost"] = search.circuit.cost();
         result["depth"] = profile.depth;
@@ -403,11 +426,103 @@ Json verify_result(const std::string &path) {
         require(circuit.cost() == entry["cost"].integer(), "declared cost mismatch");
         auto profile = depth_profile(circuit);
         require(profile.depth == entry["depth"].integer(), "declared depth mismatch");
+        if (data.has("method") && data["method"].string() == "POST_REWRITE")
+            require(circuit.inputs == data["inputs"].int32() && circuit.pruned().cost() == circuit.cost() &&
+                        circuit.cost() == data["cost"].int32() && profile.depth == data["depth"].int32() &&
+                        profile.depth <= data["depth_limit"].int32() &&
+                        circuit.cost() <= data["input_cost"].int32() &&
+                        data["rewrite_trials_used"].uint64() <= data["rewrite_trials"].uint64(),
+                    "invalid post-rewrite result");
+        if (data.has("method") && data["method"].string() == "DEPTH_BOUNDED_DXSETS") {
+            require(circuit.inputs == data["inputs"].int32() &&
+                        profile.depth <= data["depth_limit"].int32() &&
+                        entry["max_fanout"].integer() == profile.max_fanout &&
+                        entry.has("output_depth") &&
+                        entry["output_depth"].arr.size() == profile.output_depth.size(),
+                    "invalid dxsets candidate metadata");
+            for (std::size_t i = 0; i < profile.output_depth.size(); ++i)
+                require(entry["output_depth"][i].integer() == profile.output_depth[i],
+                        "invalid dxsets candidate output depth");
+        }
         ++checked;
         reports.arr.push_back(Json::object({{"label", label},
                                             {"status", "verified"},
                                             {"cost", circuit.cost()},
                                             {"depth", profile.depth}}));
+    }
+    if (data.has("method") && data["method"].string() == "DEPTH_BOUNDED_DXSETS") {
+        const int inputs = data["inputs"].int32();
+        require(inputs > 0 && data["outputs"].integer() == static_cast<std::int64_t>(rows.size()),
+                "dxsets dimensions mismatch");
+        for (const auto &row : rows)
+            require(row.bits() <= static_cast<std::size_t>(inputs),
+                    "dxsets target exceeds input width");
+        const int depth_limit = data["depth_limit"].int32();
+        const int lb = depth_lower_bound(rows);
+        require(depth_limit >= 0 && data["depth_lower_bound"].integer() == lb,
+                "dxsets depth bound mismatch");
+        const std::string overall = data["status"].string();
+        require(overall == "verified" || overall == "infeasible_by_lower_bound" ||
+                    overall == "timeout",
+                "invalid dxsets overall status");
+        if (overall == "verified") {
+            require(checked > 0 && !data["cost"].null() && !data["depth"].null(),
+                    "verified dxsets result missing cost or depth");
+            int best_cost = std::numeric_limits<int>::max();
+            int best_depth = std::numeric_limits<int>::max();
+            for (const auto &rep : reports.arr) {
+                if (rep["status"].string() != "verified") continue;
+                const int rc = rep["cost"].int32();
+                const int rd = rep["depth"].int32();
+                if (rc < best_cost || (rc == best_cost && rd < best_depth)) {
+                    best_cost = rc;
+                    best_depth = rd;
+                }
+            }
+            require(data["cost"].int32() == best_cost && data["depth"].int32() == best_depth &&
+                        best_depth <= depth_limit,
+                    "dxsets summary cost/depth mismatch");
+        } else {
+            if (overall == "infeasible_by_lower_bound")
+                require(depth_limit < lb, "dxsets infeasible status inconsistent with lower bound");
+            require(checked == 0 && data["cost"].null() && data["depth"].null(),
+                    "unfinished dxsets result must have null cost and no verified candidates");
+        }
+    }
+    if (data.has("method") && data["method"].string() == "MERGED_RESULT") {
+        const int inputs = data["inputs"].int32();
+        require(inputs > 0 && data["outputs"].integer() == static_cast<std::int64_t>(rows.size()),
+                "merged dimensions mismatch");
+        for (const auto &row : rows)
+            require(row.bits() <= static_cast<std::size_t>(inputs),
+                    "merged target exceeds input width");
+        const int depth_limit = data["depth_limit"].int32();
+        require(depth_limit >= 0 && data["depth_lower_bound"].integer() == depth_lower_bound(rows),
+                "merged depth bound mismatch");
+        require(data["status"].string() == "verified" && checked == 1 &&
+                    reports.arr.size() == 1 && data["candidates"].arr.size() == 1,
+                "merged result must contain one verified candidate");
+        const auto &entry = data["candidates"][0];
+        auto entry_circuit = Circuit::from_json(entry["circuit"]);
+        auto merged_circuit = Circuit::from_json(data["circuit"]);
+        require(entry_circuit.json().dump(-1) == merged_circuit.json().dump(-1),
+                "merged top-level circuit mismatch");
+        auto profile = depth_profile(merged_circuit);
+        require(merged_circuit.inputs == inputs &&
+                    merged_circuit.outputs.size() == rows.size() &&
+                    merged_circuit.cost() == data["cost"].int32() &&
+                    profile.depth == data["depth"].int32() &&
+                    profile.depth <= depth_limit &&
+                    data["max_fanout"].integer() == profile.max_fanout &&
+                    data["output_depth"].arr.size() == profile.output_depth.size() &&
+                    entry["max_fanout"].integer() == profile.max_fanout &&
+                    entry["output_depth"].arr.size() == profile.output_depth.size(),
+                "merged metrics mismatch");
+        for (std::size_t i = 0; i < profile.output_depth.size(); ++i) {
+            require(data["output_depth"][i].integer() == profile.output_depth[i] &&
+                        entry["output_depth"][i].integer() == profile.output_depth[i],
+                    "merged output depth mismatch");
+        }
     }
     return Json::object({{"status", "verified"},
                          {"file", path},
@@ -480,7 +595,7 @@ Json verify_bounded_result(const std::string &path) {
     std::uint64_t max_rounds = 0;
     if (has_max_rounds)
         max_rounds = data["max_rounds"].uint64();
-    if (has_round_limit && has_max_rounds)
+    if (!data.has("max_rollouts") && has_round_limit && has_max_rounds)
         require(max_rounds <= round_limit, "bounded maximum rounds exceed the round limit");
     require(std::isfinite(data["timeout_seconds"].number()) &&
                 data["timeout_seconds"].number() >= 0,
@@ -488,7 +603,7 @@ Json verify_bounded_result(const std::string &path) {
     const auto explored_states = data["explored_states"].uint64();
     (void)data["pruned_depth"].uint64();
     (void)data["pruned_bound"].uint64();
-    if (has_max_states)
+    if (!data.has("max_rollouts") && has_max_states)
         require(explored_states <= max_states, "bounded explored states exceed the state limit");
     if (data.has("toggle_candidates"))
         (void)data["toggle_candidates"].uint64();
@@ -512,6 +627,40 @@ Json verify_bounded_result(const std::string &path) {
         for (const auto &entry : data["incumbent_files"].arr) (void)entry.string();
     }
     const std::string status = data["status"].string();
+    if (data.has("max_rollouts")) {
+        require(data["max_rollouts"].int32() > 0 && data["rollout_mode"].int32() >= 0 &&
+                    data["rollout_mode"].int32() <= 3, "invalid rollout settings");
+        const int attempted = data["rollouts_attempted"].int32();
+        require(attempted >= 0 && attempted <= data["max_rollouts"].int32() && depth_limit <= 30,
+                "invalid rollout count or depth");
+        const auto &counts = data["verified_count_by_depth"];
+        const auto &costs = data["min_cost_by_depth"];
+        require(counts.arr.size() == static_cast<std::size_t>(depth_limit + 1) &&
+                    costs.arr.size() == counts.arr.size(), "invalid rollout histogram size");
+        std::int64_t total = 0;
+        int best = std::numeric_limits<int>::max();
+        for (int depth = 0; depth <= depth_limit; ++depth) {
+            const auto count = counts[depth].int32();
+            require(count >= 0, "negative rollout histogram count");
+            total += count;
+            if (count == 0) {
+                require(costs[depth].null(), "empty rollout bin has a cost");
+                continue;
+            }
+            auto witness = Circuit::from_json(data["depth_witnesses"][std::to_string(depth)]);
+            witness.verify(rows);
+            require(witness.inputs == inputs && witness.cost() == costs[depth].int32() &&
+                        witness.pruned().cost() == witness.cost() && depth_profile(witness).depth == depth,
+                    "invalid rollout depth witness");
+            best = std::min(best, witness.cost());
+        }
+        require(total == data["published_candidates"].integer() && total <= attempted &&
+                    (data["rollout_stop"].string() != "budget" ||
+                     (total == attempted && total == data["max_rollouts"].integer())),
+                "rollout histogram count mismatch");
+        require(total ? status == "verified" && best == data["cost"].int32() : status != "verified",
+                "rollout minimum mismatch");
+    }
     require(status == "verified" || status == "timeout" || status == "search_failed" ||
                 status == "infeasible_by_lower_bound",
             "invalid bounded result status");
@@ -551,5 +700,249 @@ Json verify_bounded_result(const std::string &path) {
                          {"cost", circuit.cost()},
                          {"depth", profile.depth},
                          {"candidates_verified", 1}});
+}
+
+Json verify_rollout_result(const std::string &path) {
+    auto data = Json::read(path);
+    require(data.has("method") && data["method"].string() == "DEPTH_BOUNDED_ROLLOUT",
+            "not a rollout result");
+    require(data.has("target_masks") && data.has("depth_limit") && data.has("inputs") &&
+                data.has("outputs") && data.has("depth_lower_bound") &&
+                data.has("beam_width") && data.has("branch_width") &&
+                data.has("max_rollouts") && data.has("timeout_seconds") &&
+                data.has("explored_states") && data.has("rollouts_attempted") &&
+                data.has("rollout_stop") && data.has("verified_count_by_depth") &&
+                data.has("min_cost_by_depth") && data.has("depth_witnesses"),
+            "rollout result is missing search metadata");
+    auto rows = json_to_masks(data["target_masks"]);
+    const int inputs = data["inputs"].int32();
+    require(inputs > 0, "rollout input count must be positive");
+    for (const auto &row : rows)
+        require(row.bits() <= static_cast<std::size_t>(inputs),
+                "rollout target mask exceeds input width");
+    require(data["outputs"].integer() == static_cast<std::int64_t>(rows.size()),
+            "rollout output count mismatch");
+    const int depth_limit = data["depth_limit"].int32();
+    require(depth_limit >= 0 && depth_limit <= 60, "rollout depth limit outside [0,60]");
+    require(data["depth_lower_bound"].integer() == depth_lower_bound(rows),
+            "rollout depth lower bound mismatch");
+    require(data["beam_width"].integer() > 0 && data["branch_width"].integer() > 0 &&
+                data["max_rollouts"].integer() > 0,
+            "rollout search parameters must be positive");
+    std::int64_t rewrite_budget = 0;
+    if (data.has("rewrite_trials")) {
+        rewrite_budget = data["rewrite_trials"].integer();
+        require(rewrite_budget >= 0, "rollout rewrite trial limit must be nonnegative");
+    }
+    std::uint64_t rewrite_used = 0;
+    if (data.has("rewrite_trials_used")) rewrite_used = data["rewrite_trials_used"].uint64();
+    require(rewrite_used <= static_cast<std::uint64_t>(rewrite_budget),
+            "rollout rewrite trials used exceed the declared budget");
+    require(std::isfinite(data["timeout_seconds"].number()) &&
+                data["timeout_seconds"].number() >= 0,
+            "rollout timeout must be finite and nonnegative");
+    (void)data["explored_states"].uint64();
+    if (data.has("max_rounds")) (void)data["max_rounds"].uint64();
+    if (data.has("published_candidates")) (void)data["published_candidates"].uint64();
+    const bool rewritten = data.has("best_source") &&
+                           data["best_source"].string() == "beam_cse_rollout_rewritten";
+    if (rewritten)
+        require(rewrite_budget > 0, "rewritten rollout requires positive rewrite_trials");
+
+    const int attempted = data["rollouts_attempted"].int32();
+    require(attempted >= 0 && attempted <= data["max_rollouts"].int32(),
+            "invalid rollout attempted count");
+    const auto &counts = data["verified_count_by_depth"];
+    const auto &costs = data["min_cost_by_depth"];
+    require(counts.arr.size() == static_cast<std::size_t>(depth_limit + 1) &&
+                costs.arr.size() == counts.arr.size(),
+            "invalid rollout histogram size");
+    std::int64_t total = 0;
+    int best = std::numeric_limits<int>::max();
+    for (int depth = 0; depth <= depth_limit; ++depth) {
+        const auto count = counts[depth].int32();
+        require(count >= 0, "negative rollout histogram count");
+        total += count;
+        if (count == 0) {
+            require(costs[depth].null(), "empty rollout bin has a cost");
+            continue;
+        }
+        auto witness = Circuit::from_json(data["depth_witnesses"][std::to_string(depth)]);
+        witness.verify(rows);
+        require(witness.inputs == inputs && witness.cost() == costs[depth].int32() &&
+                    witness.pruned().cost() == witness.cost() &&
+                    depth_profile(witness).depth == depth,
+                "invalid rollout depth witness");
+        best = std::min(best, witness.cost());
+    }
+    const std::string status = data["status"].string();
+    const std::int64_t expected_extra = rewritten ? 1 : 0;
+    require((!data.has("published_candidates") ||
+             total == data["published_candidates"].integer()) &&
+                total <= attempted + expected_extra &&
+                (data["rollout_stop"].string() != "budget" ||
+                 (attempted == data["max_rollouts"].integer() &&
+                  total == attempted + expected_extra)),
+            "rollout histogram count mismatch");
+    require(total ? status == "verified" && best == data["cost"].int32() : status != "verified",
+            "rollout minimum mismatch");
+    require(status == "verified" || status == "timeout" || status == "search_failed" ||
+                status == "infeasible_by_lower_bound",
+            "invalid rollout result status");
+    if (status != "verified") {
+        if (status == "infeasible_by_lower_bound")
+            require(depth_limit < depth_lower_bound(rows),
+                    "lower-bound infeasibility status is inconsistent");
+        require(data.has("cost") && data["cost"].null(),
+                "unfinished rollout result must have null cost");
+        require(!data.has("circuit"), "unfinished rollout result cannot contain a circuit");
+        return Json::object({{"status", "verified"},
+                             {"file", path},
+                             {"result_status", status},
+                             {"candidates_verified", 0}});
+    }
+    require(data.has("circuit") && data.has("cost") && data.has("depth"),
+            "verified rollout result is missing circuit metrics");
+    auto circuit = Circuit::from_json(data["circuit"]);
+    require(circuit.inputs == inputs && circuit.outputs.size() == rows.size(),
+            "rollout circuit dimensions mismatch");
+    circuit.verify(rows);
+    require(circuit.cost() == data["cost"].integer(), "rollout cost mismatch");
+    auto profile = depth_profile(circuit);
+    require(profile.depth == data["depth"].integer(), "rollout depth mismatch");
+    require(profile.depth <= depth_limit, "rollout depth limit exceeded");
+    require(data.has("max_fanout") && data["max_fanout"].integer() == profile.max_fanout,
+            "rollout fanout mismatch");
+    require(data.has("output_depth") && data["output_depth"].type == Json::Type::Array &&
+                data["output_depth"].arr.size() == profile.output_depth.size(),
+            "rollout output depth metadata mismatch");
+    for (std::size_t i = 0; i < profile.output_depth.size(); ++i)
+        require(data["output_depth"][i].integer() == profile.output_depth[i],
+                "rollout output depth mismatch");
+    return Json::object({{"status", "verified"},
+                         {"file", path},
+                         {"result_status", "verified"},
+                         {"cost", circuit.cost()},
+                         {"depth", profile.depth},
+                         {"candidates_verified", 1}});
+}
+
+Json post_rewrite(const std::string &path, int trials, int selected_depth) {
+    auto data = Json::read(path);
+    const std::string method = data.has("method") ? data["method"].string() : "";
+    if (method == "DEPTH_BOUNDED_XSET_BEAM")
+        verify_bounded_result(path);
+    else if (method == "DEPTH_BOUNDED_ROLLOUT")
+        verify_rollout_result(path);
+    else
+        verify_result(path);
+
+    require(data.has("target_masks") && data.has("depth_limit"),
+            "post-rewrite requires target_masks and depth_limit");
+    require(data.has("status") && data["status"].string() == "verified",
+            "post-rewrite requires a verified input result");
+    const auto rows = json_to_masks(data["target_masks"]);
+    const int depth_limit = data["depth_limit"].int32();
+
+    Circuit original;
+    if (selected_depth >= 0) {
+        if (data.has("depth_witnesses") &&
+            data["depth_witnesses"].has(std::to_string(selected_depth))) {
+            original = Circuit::from_json(
+                data["depth_witnesses"][std::to_string(selected_depth)]);
+        } else if (data.has("candidates")) {
+            bool found = false;
+            for (const auto &entry : data["candidates"].arr) {
+                if (entry["status"].string() == "verified" &&
+                    entry["depth"].int32() == selected_depth) {
+                    auto c = Circuit::from_json(entry["circuit"]);
+                    if (!found || c.cost() < original.cost()) {
+                        original = std::move(c);
+                        found = true;
+                    }
+                }
+            }
+            require(found, "no verified candidate at requested depth");
+        } else {
+            require(false, "no depth witness at requested depth");
+        }
+    } else if (data.has("circuit")) {
+        original = Circuit::from_json(data["circuit"]);
+    } else if (data.has("candidates")) {
+        bool found = false;
+        std::pair<int, int> best_metric{0, 0};
+        for (const auto &entry : data["candidates"].arr) {
+            if (entry["status"].string() != "verified") continue;
+            auto c = Circuit::from_json(entry["circuit"]);
+            const std::pair<int, int> metric{c.cost(), entry["depth"].int32()};
+            if (!found || metric < best_metric) {
+                best_metric = metric;
+                original = std::move(c);
+                found = true;
+            }
+        }
+        require(found, "no verified candidate in input result");
+    } else {
+        require(false, "input result has no circuit");
+    }
+
+    int used = 0;
+    auto circuit = rewrite_depth_gates(original, rows, depth_limit, trials,
+                                       std::chrono::steady_clock::time_point::max(), &used).pruned();
+    circuit.verify(rows);
+    require(depth_profile(circuit).depth <= depth_limit, "post-rewrite exceeded depth limit");
+    auto entry = candidate("rewritten", circuit, "POST_REWRITE", -1, false);
+    return Json::object({{"method","POST_REWRITE"},{"status","verified"},{"source",path},
+                         {"selected_depth",selected_depth},{"input_cost",original.cost()},
+                         {"inputs",original.inputs},{"depth_limit",data["depth_limit"]},
+                         {"cost",circuit.cost()},{"depth",entry["depth"]},{"rewrite_trials",trials},
+                         {"rewrite_trials_used",used},{"target_masks",data["target_masks"]},
+                         {"candidates",Json::array({entry})}});
+}
+
+Json dxsets_result(const BitRows &rows, int inputs, const Json &source,
+                   const DxsetsOptions &options) {
+    auto search = synthesize_dxsets(rows, inputs, options);
+    auto result = Json::object({{"status", search.status},
+                                {"method", "DEPTH_BOUNDED_DXSETS"},
+                                {"scope", "fixed-input-to-fixed-output XOR network"},
+                                {"source", source},
+                                {"inputs", inputs},
+                                {"outputs", int(rows.size())},
+                                {"depth_limit", options.max_depth},
+                                {"depth_lower_bound", search.depth_lower_bound},
+                                {"thresh", options.thresh},
+                                {"nstart", options.nstart},
+                                {"max_reps", options.max_reps},
+                                {"policy", options.policy},
+                                {"greedy_residual", options.greedy_residual},
+                                {"restarts", options.restarts},
+                                {"restarts_completed", search.restarts_completed},
+                                {"top_k", options.top_k},
+                                {"rewrite_trials", options.rewrite_trials},
+                                {"threads", options.threads},
+                                {"seed", std::uint64_t(options.seed)},
+                                {"timeout_seconds", options.timeout_seconds},
+                                {"target_masks", masks_to_json(rows)},
+                                {"candidates", Json::array()},
+                                {"pareto_front", Json::array()},
+                                {"cost", Json()},
+                                {"depth", Json()},
+                                {"note", "Depth is a hard output constraint; verified results are "
+                                         "heuristic upper bounds."}});
+    for (const auto &[depth, circuit] : search.best_by_depth) {
+        result["candidates"].arr.push_back(
+            candidate("dxsets-d" + std::to_string(depth), circuit, "DEPTH_BOUNDED_DXSETS", -1,
+                      true));
+    }
+    mark_frontier(result);
+    if (search.status == "verified") {
+        search.best.verify(rows);
+        auto profile = depth_profile(search.best);
+        require(profile.depth <= options.max_depth, "dxsets result exceeds depth limit");
+        result["cost"] = search.best.cost();
+        result["depth"] = profile.depth;
+    }
+    return result;
 }
 } // namespace xd

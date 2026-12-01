@@ -7,7 +7,8 @@ CXXFLAGS ?= -O3 -DNDEBUG
 override CXXFLAGS += -std=c++17 -Wall -Wextra -Wpedantic -pthread
 
 CORE = src/xd_json.cpp src/xd_core_mask.cpp src/xd_core_circuit.cpp src/xd_core_network.cpp
-LOCAL = src/xd_depth.cpp src/xd_greedy.cpp src/xd_rebalance.cpp src/xd_rewrite.cpp src/xd_frontier.cpp src/xd_search.cpp src/xd_xsets.cpp
+LOCAL = src/xd_depth.cpp src/xd_rebalance.cpp src/xd_rewrite.cpp src/xd_frontier.cpp src/xd_xsets.cpp
+LOCAL += src/xd_rollout.cpp src/xd_dxsets.cpp
 
 .PHONY: all generate test test-full clean
 all: $(BUILD)/xordepth
@@ -19,9 +20,6 @@ $(BUILD)/xordepth: apps/xordepth.cpp $(LOCAL) $(CORE) | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/xd-test: tests/xd_test.cpp $(LOCAL) $(CORE) | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
-
-$(BUILD)/xd-search-test: tests/xd_search_test.cpp $(LOCAL) $(CORE) | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/trace-replay-test: tests/trace_replay_test.cpp $(CORE) | $(BUILD)
@@ -36,9 +34,16 @@ $(BUILD)/xordepth-matrix-gen: apps/xordepth_matrix_gen.cpp | $(BUILD)
 generate: $(BUILD)/xordepth-matrix-gen
 	$(BUILD)/xordepth-matrix-gen data/matrices
 
-test: all $(BUILD)/xd-test $(BUILD)/xd-search-test $(BUILD)/trace-replay-test $(BUILD)/matrix-suite-test generate
+$(BUILD)/rollout-test: tests/rollout_test.cpp $(LOCAL) $(CORE) | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+$(BUILD)/dxsets-test: tests/dxsets_test.cpp $(LOCAL) $(CORE) | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+test: all $(BUILD)/xd-test $(BUILD)/trace-replay-test $(BUILD)/matrix-suite-test $(BUILD)/rollout-test $(BUILD)/dxsets-test generate
+	$(BUILD)/rollout-test
+	$(BUILD)/dxsets-test
 	$(BUILD)/xd-test
-	$(BUILD)/xd-search-test
 	$(BUILD)/trace-replay-test
 	$(BUILD)/matrix-suite-test data/matrices/sample.manifest
 	bash tests/cli_test.sh $(BUILD)/xordepth

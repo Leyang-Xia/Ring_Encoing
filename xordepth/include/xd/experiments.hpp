@@ -18,19 +18,26 @@ struct Options {
 // Count/depth Pareto set for one fixed matrix. BitRows are the fixed-input targets.
 Json frontier(const BitRows &rows, int inputs, const Json &source, const Options &options);
 
-// Run the hard-depth bounded search and serialize one complete result record.
-Json bounded_result(const BitRows &rows, int inputs, const Json &source,
-                    const BoundedScheduleOptions &options);
+// Run depth-bounded CSE rollout beam search and serialize one complete result record.
+Json rollout_result(const BitRows &rows, int inputs, const Json &source,
+                    const RolloutOptions &options);
+
+// Run depth-bounded GF(2) residual-basis X-Sets synthesis and serialize results.
+Json dxsets_result(const BitRows &rows, int inputs, const Json &source,
+                   const DxsetsOptions &options);
 
 // Depth audit of every circuit stored in the given files. Metrics only: the
 // files themselves are never rewritten.
 Json audit(const std::vector<std::string> &files);
 
-// Re-check a saved frontier result: symbolic execution of every candidate
-// against its stored target masks, plus a check of the declared cost and depth.
+// Re-check a saved result: symbolic execution of every candidate against its
+// stored target masks, plus a check of the declared cost and depth.
 Json verify_result(const std::string &path);
 
-// Re-check one hard-depth bounded result record.
+// Re-check one saved DEPTH_BOUNDED_ROLLOUT result record.
+Json verify_rollout_result(const std::string &path);
+
+// Re-check one historical DEPTH_BOUNDED_XSET_BEAM result record.
 Json verify_bounded_result(const std::string &path);
 
 // Recursively collect every circuit object (has ops/outputs/cost) nested in a
@@ -42,6 +49,7 @@ std::vector<Circuit> collect_circuits(const Json &value);
 // enforce the base depth limit, choose the best by (cost, depth), and write a
 // complete bounded result in the base shape. Input files are never rewritten.
 Json merge_results(const std::vector<std::string> &paths);
+Json post_rewrite(const std::string &path, int trials, int selected_depth);
 
 // Parse a 01 matrix: one output per line, one input per column.
 BitRows read_matrix(const std::string &path, int &inputs);
