@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,13 +28,6 @@ DepthProfile depth_profile(const Circuit &circuit);
 // sharing and fanout, so it is weak: it is a floor, not a target.
 int depth_lower_bound(const BitRows &targets);
 
-// MW_SQ-style support summary over node-id rows: counts every unordered pair of
-// node ids within each row and returns (maximum support, number of pairs that
-// attain it). Empty rows and rows with fewer than two entries contribute
-// nothing, so an all-trivial input yields (0, 0). Cost is O(sum t(t-1)/2).
-std::pair<std::size_t, std::size_t> mwsq_support_summary(
-    const std::vector<std::vector<int>> &rows);
-
 struct ScheduleOptions {
     // A pair of signals must appear in at least this many output rows before it
     // is materialized as a shared node. 0 or 1 disables sharing entirely.
@@ -42,92 +36,46 @@ struct ScheduleOptions {
     bool depth_aware = false;
 };
 
-struct BoundedScheduleOptions {
+struct RolloutOptions {
     int max_depth = 0;
     int beam_width = 64;
     int branch_width = 16;
-    int max_representations = 8;
-    int restarts = 8;
-    // Total completable-greedy attempts, alternating plain and lookahead.
-    int greedy_restarts = 2;
-    // MW_SQ-style lookahead rescoring of greedy tie sets. Off by default; when
-    // off every greedy attempt is bit-identical to the previous behavior.
-    bool greedy_mwsq = false;
-    // Optional selective lookahead. Zero disables the extra probing pass;
-    // otherwise the first K candidates are simulated for L future steps.
-    int lookahead_width = 0;
-    int lookahead_depth = 0;
-    int residual_pairs = 0;
-    int residual_targets = 0;
-    bool allow_empty_toggle = false;
+    int max_rollouts = 64;
     int rewrite_trials = 0;
-    // Repeatable external incumbent files whose verified circuits join the
-    // unified candidate pool with zero search time.
-    std::vector<std::string> incumbent_paths;
-    // Worker threads for the greedy portfolio and per-layer Beam expansion.
-    // 1 keeps the historical sequential path bit-for-bit; larger values are
-    // deterministic as well: results are collected and merged in the same
-    // order the sequential path produces (wall-clock timeout runs excepted,
-    // as they already are machine-dependent).
-    int threads = 1;
-    std::size_t max_states = 10000;
     std::uint64_t seed = 0;
     double timeout_seconds = 180.0;
-    // Internal monotonic deadline used by SearchState; not serialized as a
+    // Internal monotonic deadline used during search; not serialized as a
     // result parameter. The public default leaves primitive tests unbounded.
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::time_point::max();
 };
 
-struct BoundedScheduleResult {
+struct RolloutResult {
+    int rollout_attempts = 0;
+    std::string rollout_stop;
+    std::map<int, int> verified_by_depth;
+    std::map<int, Circuit> best_by_depth;
     std::string status;
     Circuit circuit;
     int depth_lower_bound = 0;
     int requested_depth = 0;
     std::size_t explored_states = 0;
-    std::size_t pruned_depth = 0;
-    std::size_t pruned_bound = 0;
-    std::size_t toggle_candidates = 0;
-    std::size_t bridge_candidates = 0;
-    std::size_t diversity_buckets = 0;
-    std::size_t state_limit = 0;
-    std::size_t round_limit = 0;
     std::size_t max_rounds = 0;
     std::size_t published_candidates = 0;
-    std::size_t incumbents_used = 0;
-    std::size_t incumbents_skipped = 0;
     std::size_t rewrite_trials_used = 0;
     std::string best_source;
 };
 
-// Internal control flow for the bounded search budget. Public callers normally
-// use the default, unbounded schedule helpers and never observe this type.
+// Internal control flow for bounded search budgets. Public callers normally
+// use the default, unbounded helpers and never observe this type.
 struct SearchDeadlineExceeded final : std::exception {
     const char *what() const noexcept override { return "xordepth search deadline exceeded"; }
 };
 
-BoundedScheduleResult synthesize_bounded(const BitRows &targets, int inputs,
-                                         const BoundedScheduleOptions &options);
-
-// Called once for every successful greedy attempt so a caller can publish each
-// result immediately instead of waiting for the whole portfolio to finish.
-using CircuitObserver = std::function<void(const Circuit &)>;
-
-// Strictly term-reducing common-subexpression elimination. Every accepted pair
-// preserves a feasible earliest-ready completion within max_depth. Restarts
-// alternate plain and bounded-lookahead attempts with the same seed; each pair
-// of attempts advances the seed by one.
-Circuit synthesize_completable(
-    const BitRows &targets, int inputs, int max_depth, int restarts, std::uint64_t seed = 0,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::time_point::max(),
-    CircuitObserver observer = {},
-    // MW_SQ-style rescoring of tied greedy candidates; false keeps the
-    // historical random choice among ties.
-    bool mwsq_tiebreak = false,
-    // Worker threads for independent restarts; attempts are published in
-    // restart order either way.
-    int threads = 1);
+// Strictly term-reducing CSE beam over Kraft-bounded rows with bitset-column
+// pair scanning, Elite(16) Gumbel sampling, and deterministic CSE completion.
+RolloutResult synthesize_rollout(const BitRows &targets, int inputs,
+                                 const RolloutOptions &options);
 
 // Plank-style common-subexpression scheduling with a depth-aware selection pass
 // and a balanced (Huffman by arrival time) final accumulation. Every output,
@@ -156,4 +104,49 @@ Circuit rewrite_depth_gates(const Circuit &circuit, const BitRows &targets, int 
                             std::chrono::steady_clock::time_point deadline =
                                 std::chrono::steady_clock::time_point::max(),
                             int *used_trials = nullptr);
+
+// Options for depth-bounded GF(2) residual-basis X-Sets synthesis (`dxsets`).
+struct DxsetsOptions {
+    int max_depth = 0;
+    int thresh = 0;
+    int nstart = 2;
+    int max_reps = 32;
+    std::string policy = "uber"; // "uber", "uber_shallow", "bp", "mw_sq"
+    bool greedy_residual = true;
+    int restarts = 1;
+    int top_k = 4;
+    int rewrite_trials = 0;
+    int threads = 1;
+    int mwsq_tie_limit = 32; // 0 = probe all max_ew ties
+    int endgame_work = 0;    // 0 = disabled; latch endgame once total_pair_work <= endgame_work
+    int endgame_thresh = -1; // -1 = disabled; in endgame, thresh = max(thresh, endgame_thresh)
+    int endgame_nstart = -1; // -1 = disabled; in endgame, nstart = max(nstart, endgame_nstart)
+    int beam_width = 1;      // 1 = standard restart mode; > 1 = strided beam search
+    int branch_width = 2;    // branches expanded per beam state at each checkpoint
+    int beam_stride = 32;    // decision steps per beam checkpoint round
+    std::uint64_t seed = 0;
+    double timeout_seconds = 0.0;
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max();
+};
+
+// Result of depth-bounded GF(2) residual-basis X-Sets synthesis.
+struct DxsetsResult {
+    std::string status; // "verified", "infeasible_by_lower_bound", "timeout"
+    int depth_lower_bound = 0;
+    int requested_depth = 0;
+    int restarts_completed = 0;
+    std::map<int, Circuit> best_by_depth;
+    Circuit best;
+};
+
+// Synthesize a depth-bounded XOR circuit using X-Sets-style Find_Two and
+// multi-node GF(2) residual decomposition under a hard Kraft depth budget.
+DxsetsResult synthesize_dxsets(const BitRows &targets, int inputs,
+                               const DxsetsOptions &options);
+
+// Verify bit-for-bit parity between the BucketIndex fast path, unindexed
+// differential Phase 2, and full state simulation across PQ mw_sq steps.
+void verify_dxsets_bucket_index_parity(const BitRows &targets, int inputs,
+                                       const DxsetsOptions &options);
 } // namespace xd

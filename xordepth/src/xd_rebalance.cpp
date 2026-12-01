@@ -12,46 +12,75 @@ void check_deadline(Deadline deadline) {
         throw SearchDeadlineExceeded();
 }
 
-void index_new(const GreedyNetwork &c, std::unordered_map<BitMask, int, BitMaskHash> &by_mask,
-               std::size_t &seen) {
-    for (; seen < c.masks.size(); ++seen)
-        by_mask.emplace(c.masks[seen], int(seen));
-}
+struct RebalanceNetwork {
+    int inputs = 0;
+    int zero_node = 0;
+    std::vector<BitMask> masks;
+    std::vector<int> depth;
+    std::vector<std::array<int, 3>> ops;
+    std::unordered_map<BitMask, int, BitMaskHash> earliest_by_mask;
 
-int xor_node(GreedyNetwork &c, std::unordered_map<BitMask, int, BitMaskHash> &by_mask,
-             std::size_t &seen, int a, int b) {
-    int node = c.xor_nodes(a, b);
-    index_new(c, by_mask, seen);
-    return node;
-}
+    explicit RebalanceNetwork(int input_count)
+        : inputs(input_count), zero_node(input_count) {
+        masks.reserve(static_cast<std::size_t>(input_count) + 64);
+        depth.reserve(static_cast<std::size_t>(input_count) + 64);
+        for (int i = 0; i < inputs; ++i) {
+            BitMask unit = BitMask::unit(i);
+            earliest_by_mask.emplace(unit, i);
+            masks.push_back(std::move(unit));
+            depth.push_back(0);
+        }
+        earliest_by_mask.emplace(BitMask(), zero_node);
+        masks.emplace_back();
+        depth.push_back(0);
+    }
 
-void record_depth(std::unordered_map<int, int> &depth, int node, int value) {
-    auto it = depth.find(node);
-    if (it == depth.end())
-        depth.emplace(node, value);
-    else
-        it->second = std::max(it->second, value);
-}
+    int xor_depth_safe(int a, int b) {
+        BitMask m = masks.at(a) ^ masks.at(b);
+        if (m.empty()) return zero_node;
+        const int d_new = 1 + std::max(depth.at(a), depth.at(b));
+        auto it = earliest_by_mask.find(m);
+        if (it != earliest_by_mask.end() && depth.at(it->second) <= d_new)
+            return it->second;
+        const int node = static_cast<int>(masks.size());
+        masks.push_back(std::move(m));
+        depth.push_back(d_new);
+        ops.push_back({node, a, b});
+        earliest_by_mask[masks.back()] = node;
+        return node;
+    }
 
-int accumulate(GreedyNetwork &c, std::unordered_map<BitMask, int, BitMaskHash> &by_mask,
-               std::size_t &seen, std::unordered_map<int, int> &depth, std::vector<int> pool,
-               Deadline deadline) {
+    Circuit export_circuit(std::vector<int> outputs) const {
+        Circuit out;
+        out.inputs = inputs;
+        out.has_zero = true;
+        out.zero_node = zero_node;
+        out.ops = ops;
+        out.outputs = std::move(outputs);
+        return out.pruned();
+    }
+};
+
+int accumulate(RebalanceNetwork &net, std::vector<int> pool, Deadline deadline) {
     while (pool.size() > 1) {
         check_deadline(deadline);
         std::sort(pool.begin(), pool.end(), [&](int a, int b) {
-            return depth.at(a) != depth.at(b) ? depth.at(a) < depth.at(b) : a < b;
+            return net.depth.at(a) != net.depth.at(b) ? net.depth.at(a) < net.depth.at(b)
+                                                      : a < b;
         });
         int a = pool[0], b = pool[1];
         pool.erase(pool.begin(), pool.begin() + 2);
-        int node = xor_node(c, by_mask, seen, a, b);
-        record_depth(depth, node, 1 + std::max(depth.at(a), depth.at(b)));
-        auto duplicate = std::find(pool.begin(), pool.end(), node);
+        int node = net.xor_depth_safe(a, b);
+        if (node == net.zero_node) continue;
+        auto duplicate = std::find_if(pool.begin(), pool.end(), [&](int id) {
+            return net.masks.at(id) == net.masks.at(node);
+        });
         if (duplicate == pool.end())
             pool.push_back(node);
         else
             pool.erase(duplicate);
     }
-    return pool.empty() ? c.inputs : pool.front();
+    return pool.empty() ? net.zero_node : pool.front();
 }
 } // namespace
 
@@ -79,18 +108,12 @@ Circuit rebalanced(const Circuit &c, std::chrono::steady_clock::time_point deadl
         return operands.count(node) && consumers[node] == 1 && !outputs.count(node);
     };
 
-    GreedyNetwork c2(c.inputs);
-    std::unordered_map<BitMask, int, BitMaskHash> by_mask;
-    std::size_t seen = 0;
-    index_new(c2, by_mask, seen);
-    std::unordered_map<int, int> depth;
-    for (int i = 0; i <= c.inputs; ++i)
-        depth.emplace(i, 0);
+    RebalanceNetwork net(c.inputs);
     std::unordered_map<int, int> mapped;
     for (int i = 0; i < c.inputs; ++i)
         mapped.emplace(i, i);
     if (c.has_zero)
-        mapped.emplace(c.zero_node, c.inputs);
+        mapped.emplace(c.zero_node, net.zero_node);
 
     std::vector<int> pool, work;
     for (const auto &op : c.ops) {
@@ -109,13 +132,16 @@ Circuit rebalanced(const Circuit &c, std::chrono::steady_clock::time_point deadl
                 continue;
             }
             int fresh = mapped.at(current);
-            auto duplicate = std::find(pool.begin(), pool.end(), fresh);
+            if (fresh == net.zero_node) continue;
+            auto duplicate = std::find_if(pool.begin(), pool.end(), [&](int id) {
+                return net.masks.at(id) == net.masks.at(fresh);
+            });
             if (duplicate == pool.end())
                 pool.push_back(fresh);
             else
                 pool.erase(duplicate);
         }
-        mapped.emplace(node, accumulate(c2, by_mask, seen, depth, pool, deadline));
+        mapped.emplace(node, accumulate(net, std::move(pool), deadline));
     }
 
     std::vector<int> result;
@@ -124,12 +150,14 @@ Circuit rebalanced(const Circuit &c, std::chrono::steady_clock::time_point deadl
         check_deadline(deadline);
         auto it = mapped.find(node);
         require(it != mapped.end(), "rebalance output is not available");
-        require(c2.masks.at(it->second) == value.at(node), "rebalance changed an output mask");
+        require(net.masks.at(it->second) == value.at(node), "rebalance changed an output mask");
         result.push_back(it->second);
     }
-    auto out = c2.export_circuit(result);
+    auto out = net.export_circuit(std::move(result));
     check_deadline(deadline);
     require(out.cost() <= c.cost(), "rebalance increased the gate count");
+    require(depth_profile(out).depth <= depth_profile(c).depth,
+            "rebalance increased circuit depth");
     return out;
 }
 } // namespace xd
