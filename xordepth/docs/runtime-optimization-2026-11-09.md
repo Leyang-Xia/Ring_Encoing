@@ -79,6 +79,6 @@ infeasible_by_lower_bound 的 D 配置问题矩阵，秒级完成）；多线程
 4 线程 38.63s。结果仍严格支配 PR：sample 与 PR V2 12/12 一致，全量
 26 优 26 平 0 劣。
 
-基准脚本：`data/results/run_full_notimeout_bench.py`（全量、读参照 D 表）。
+原历史 `bounded` 基准脚本 `data/results/run_full_notimeout_bench.py`（全量、读参照 D 表）已随 `xordepth bounded` 命令一同退役，保留于 git 历史（提交 `85fe1a6`）。
 中间版本基准目录已清理，完整轨迹保留在 git 历史中；当前结果目录为
 `data/results/xordepth_full_threads4_mwsqpar_rerun_20261109/`。
