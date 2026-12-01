@@ -117,6 +117,13 @@ struct DxsetsOptions {
     int top_k = 4;
     int rewrite_trials = 0;
     int threads = 1;
+    int mwsq_tie_limit = 32; // 0 = probe all max_ew ties
+    int endgame_work = 0;    // 0 = disabled; latch endgame once total_pair_work <= endgame_work
+    int endgame_thresh = -1; // -1 = disabled; in endgame, thresh = max(thresh, endgame_thresh)
+    int endgame_nstart = -1; // -1 = disabled; in endgame, nstart = max(nstart, endgame_nstart)
+    int beam_width = 1;      // 1 = standard restart mode; > 1 = strided beam search
+    int branch_width = 2;    // branches expanded per beam state at each checkpoint
+    int beam_stride = 32;    // decision steps per beam checkpoint round
     std::uint64_t seed = 0;
     double timeout_seconds = 0.0;
     std::chrono::steady_clock::time_point deadline =
@@ -137,4 +144,9 @@ struct DxsetsResult {
 // multi-node GF(2) residual decomposition under a hard Kraft depth budget.
 DxsetsResult synthesize_dxsets(const BitRows &targets, int inputs,
                                const DxsetsOptions &options);
+
+// Verify bit-for-bit parity between the BucketIndex fast path, unindexed
+// differential Phase 2, and full state simulation across PQ mw_sq steps.
+void verify_dxsets_bucket_index_parity(const BitRows &targets, int inputs,
+                                       const DxsetsOptions &options);
 } // namespace xd

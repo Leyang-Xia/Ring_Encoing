@@ -87,6 +87,22 @@ grep -q '"status": "verified"' "$tmp/dxsets.json"
 "$tool" verify "$tmp/dxsets.json" | grep -q '"status": "verified"'
 "$tool" audit "$tmp/dxsets.json" | grep -q '"status": "verified"'
 
+"$tool" dxsets "$root/data/matrices/vandermonde_8to17_direct.txt" --depth 5 --policy mw_sq \
+  --thresh 0 --nstart 0 --no-greedy-residual --mwsq-ties 0 \
+  --endgame-work 512 --endgame-thresh 1 --endgame-nstart 2 \
+  --beam 4 --branch 2 --beam-stride 4 --threads 2 --no-timeout \
+  --output "$tmp/dxsets-beam.json" >/dev/null
+grep -q '"mwsq_tie_limit": 0' "$tmp/dxsets-beam.json"
+grep -q '"endgame_work": 512' "$tmp/dxsets-beam.json"
+grep -q '"endgame_thresh": 1' "$tmp/dxsets-beam.json"
+grep -q '"endgame_nstart": 2' "$tmp/dxsets-beam.json"
+grep -q '"beam_width": 4' "$tmp/dxsets-beam.json"
+grep -q '"branch_width": 2' "$tmp/dxsets-beam.json"
+grep -q '"beam_stride": 4' "$tmp/dxsets-beam.json"
+"$tool" verify "$tmp/dxsets-beam.json" | grep -q '"status": "verified"'
+expect_fail "$tool" dxsets "$tmp/four.txt" --depth 2 --endgame-nstart 4 --output "$tmp/bad.json"
+expect_fail "$tool" dxsets "$tmp/four.txt" --depth 2 --beam-stride 0 --output "$tmp/bad.json"
+
 "$tool" dxsets "$tmp/four.txt" --depth 1 --output "$tmp/dxsets-infeasible.json" >/dev/null
 grep -q '"status": "infeasible_by_lower_bound"' "$tmp/dxsets-infeasible.json"
 "$tool" verify "$tmp/dxsets-infeasible.json" | grep -q '"status": "verified"'

@@ -205,6 +205,161 @@ void test_mwsq_and_bp_differential_paths() {
     }
 }
 
+void test_bucket_index_equivalence() {
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+    {
+        int inputs = 0;
+        const BitRows targets =
+            read_matrix((root / "data/matrices/generated/dense_24x40_seed123.txt").string(), inputs);
+        const int depth_limit = std::max(5, depth_lower_bound(targets) + 1);
+        for (int ties : {32, 0}) {
+            DxsetsOptions opts0;
+            opts0.max_depth = depth_limit;
+            opts0.thresh = 0;
+            opts0.nstart = 0;
+            opts0.greedy_residual = false;
+            opts0.max_reps = 16;
+            opts0.policy = "mw_sq";
+            opts0.mwsq_tie_limit = ties;
+            opts0.timeout_seconds = 15.0;
+            verify_dxsets_bucket_index_parity(targets, inputs, opts0);
+
+            DxsetsOptions opts1 = opts0;
+            opts1.thresh = 1;
+            opts1.nstart = 2;
+            verify_dxsets_bucket_index_parity(targets, inputs, opts1);
+        }
+    }
+    {
+        int inputs = 0;
+        const BitRows targets =
+            read_matrix((root / "data/matrices/generated/dense_40x64_seed123.txt").string(), inputs);
+        for (int ties : {32, 0}) {
+            DxsetsOptions opts;
+            opts.max_depth = 6;
+            opts.thresh = 0;
+            opts.nstart = 0;
+            opts.greedy_residual = false;
+            opts.max_reps = 16;
+            opts.policy = "mw_sq";
+            opts.mwsq_tie_limit = ties;
+            opts.timeout_seconds = 20.0;
+            verify_dxsets_bucket_index_parity(targets, inputs, opts);
+        }
+    }
+}
+
+void test_tie_limit_endgame_and_beam() {
+    const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+    for (const std::string &rel :
+         {"data/matrices/vandermonde_8to17_direct.txt",
+          "data/matrices/generated/dense_24x40_seed123.txt"}) {
+        int inputs = 0;
+        const BitRows targets = read_matrix((root / rel).string(), inputs);
+        const int depth_limit = std::max(5, depth_lower_bound(targets) + 2);
+
+        for (int ties : {32, 0}) {
+            DxsetsOptions opts;
+            opts.max_depth = depth_limit;
+            opts.thresh = 0;
+            opts.nstart = 0;
+            opts.greedy_residual = false;
+            opts.policy = "mw_sq";
+            opts.mwsq_tie_limit = ties;
+            opts.timeout_seconds = 15.0;
+            auto res = synthesize_dxsets(targets, inputs, opts);
+            require(res.status == "verified", "mwsq_tie_limit test failed on " + rel);
+            res.best.verify(targets);
+            require(depth_profile(res.best).depth <= depth_limit,
+                    "mwsq_tie_limit test exceeded depth limit on " + rel);
+        }
+
+        // Endgame adaptive thresh=1 / nstart=2
+        {
+            DxsetsOptions opts;
+            opts.max_depth = depth_limit;
+            opts.thresh = 0;
+            opts.nstart = 0;
+            opts.greedy_residual = false;
+            opts.max_reps = 16;
+            opts.policy = "mw_sq";
+            opts.mwsq_tie_limit = 0;
+            opts.endgame_work = 4096;
+            opts.endgame_thresh = 1;
+            opts.endgame_nstart = 2;
+            opts.timeout_seconds = 15.0;
+            auto res = synthesize_dxsets(targets, inputs, opts);
+            require(res.status == "verified", "endgame adaptive test failed on " + rel);
+            res.best.verify(targets);
+            require(depth_profile(res.best).depth <= depth_limit,
+                    "endgame adaptive test exceeded depth limit on " + rel);
+        }
+
+        // Strided beam determinism across single and multi-threaded modes (inner & outer).
+        for (const std::string &policy : {"mw_sq", "uber"}) {
+            DxsetsOptions seq;
+            seq.max_depth = depth_limit;
+            seq.thresh = 0;
+            seq.nstart = 0;
+            seq.greedy_residual = false;
+            seq.max_reps = 16;
+            seq.policy = policy;
+            seq.mwsq_tie_limit = 0;
+            seq.endgame_work = 2048;
+            seq.endgame_thresh = 1;
+            seq.endgame_nstart = 2;
+            seq.beam_width = 4;
+            seq.branch_width = 2;
+            seq.beam_stride = 4;
+            seq.restarts = 1;
+            seq.threads = 1;
+            seq.timeout_seconds = 20.0;
+
+            DxsetsOptions par = seq;
+            par.threads = 4;
+
+            auto r_seq = synthesize_dxsets(targets, inputs, seq);
+            auto r_par = synthesize_dxsets(targets, inputs, par);
+            require(r_seq.status == "verified" && r_par.status == "verified",
+                    "beam inner-thread test failed on " + rel);
+            r_seq.best.verify(targets);
+            require(depth_profile(r_seq.best).depth <= depth_limit,
+                    "beam exceeded depth limit on " + rel);
+            require(r_seq.best.ops == r_par.best.ops && r_seq.best.outputs == r_par.best.outputs,
+                    "beam inner-thread determinism mismatch on " + rel);
+        }
+
+        // Outer-parallel randomized beam restarts determinism.
+        {
+            DxsetsOptions seq;
+            seq.max_depth = depth_limit;
+            seq.thresh = 0;
+            seq.nstart = 0;
+            seq.greedy_residual = false;
+            seq.policy = "mw_sq";
+            seq.mwsq_tie_limit = 0;
+            seq.beam_width = 4;
+            seq.branch_width = 2;
+            seq.beam_stride = 4;
+            seq.restarts = 4;
+            seq.top_k = 4;
+            seq.seed = 42;
+            seq.threads = 1;
+            seq.timeout_seconds = 20.0;
+
+            DxsetsOptions par = seq;
+            par.threads = 4;
+
+            auto r_seq = synthesize_dxsets(targets, inputs, seq);
+            auto r_par = synthesize_dxsets(targets, inputs, par);
+            require(r_seq.status == "verified" && r_par.status == "verified",
+                    "beam outer-thread test failed on " + rel);
+            require(r_seq.best.ops == r_par.best.ops && r_seq.best.outputs == r_par.best.outputs,
+                    "beam outer-thread determinism mismatch on " + rel);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -214,5 +369,7 @@ int main() {
     test_policies_and_nstart_on_vandermonde();
     test_deterministic_threads();
     test_mwsq_and_bp_differential_paths();
+    test_bucket_index_equivalence();
+    test_tie_limit_endgame_and_beam();
     std::cout << "dxsets tests passed\n";
 }

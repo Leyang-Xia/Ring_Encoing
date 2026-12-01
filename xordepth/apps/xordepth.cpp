@@ -25,14 +25,19 @@ Options:
   --also FILE.json   offer stored circuits that compute the same transform
   --depth D          hard maximum output depth for bounded search (rollout/dxsets)
   --max-rollouts N   evaluate up to N rollout beam states (depth <= 60, default 64)
-  --beam N           rollout beam width (default 64)
-  --branch N         rollout candidates expanded per state (default 16)
+  --beam N           beam width (rollout default 64; dxsets default 1 = restart mode)
+  --branch N         candidates expanded per state (rollout default 16; dxsets default 2)
+  --beam-stride N    decision steps per dxsets beam checkpoint round (default 32)
   --restarts N       dxsets randomized restarts (default 1)
   --rewrite-trials N bounded post-search shared-gate rewrite attempts
   --thresh N         dxsets representation size slack (default 0)
   --nstart N         dxsets residual tuple order in [0,3] (default 2)
   --max-reps N       dxsets retained representations per target (default 32)
   --policy NAME      dxsets selection policy: uber|uber_shallow|bp|mw_sq
+  --mwsq-ties N      dxsets mw_sq tie-probe cap (default 32; 0 = probe all ties)
+  --endgame-work N   dxsets endgame work trigger (0 = disabled)
+  --endgame-thresh N dxsets representation size slack once endgame latches
+  --endgame-nstart N dxsets residual tuple order in [0,3] once endgame latches
   --top-k N          dxsets randomized top-k rank sampling (default 4)
   --no-greedy-residual disable dxsets greedy multi-node residual pass
   --seed N           candidate-order seed
@@ -128,11 +133,18 @@ int main(int argc, char **argv) {
                 rollout_options.max_rollouts = parse_int(value());
                 require(rollout_options.max_rollouts > 0, "--max-rollouts must be positive");
             } else if (key == "--beam") {
-                rollout_options.beam_width = parse_int(value());
-                require(rollout_options.beam_width > 0, "--beam must be positive");
+                const int w = parse_int(value());
+                require(w > 0, "--beam must be positive");
+                rollout_options.beam_width = w;
+                dxsets_options.beam_width = w;
             } else if (key == "--branch") {
-                rollout_options.branch_width = parse_int(value());
-                require(rollout_options.branch_width > 0, "--branch must be positive");
+                const int w = parse_int(value());
+                require(w > 0, "--branch must be positive");
+                rollout_options.branch_width = w;
+                dxsets_options.branch_width = w;
+            } else if (key == "--beam-stride") {
+                dxsets_options.beam_stride = parse_int(value());
+                require(dxsets_options.beam_stride > 0, "--beam-stride must be positive");
             } else if (key == "--restarts") {
                 dxsets_options.restarts = parse_int(value());
             } else if (key == "--rewrite-trials") {
@@ -147,6 +159,14 @@ int main(int argc, char **argv) {
                 dxsets_options.max_reps = parse_int(value());
             } else if (key == "--policy") {
                 dxsets_options.policy = value();
+            } else if (key == "--mwsq-ties") {
+                dxsets_options.mwsq_tie_limit = parse_int(value());
+            } else if (key == "--endgame-work") {
+                dxsets_options.endgame_work = parse_int(value());
+            } else if (key == "--endgame-thresh") {
+                dxsets_options.endgame_thresh = parse_int(value());
+            } else if (key == "--endgame-nstart") {
+                dxsets_options.endgame_nstart = parse_int(value());
             } else if (key == "--top-k") {
                 dxsets_options.top_k = parse_int(value());
             } else if (key == "--no-greedy-residual") {

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -31,10 +32,58 @@ struct NodeRecord {
     int right = -1;
 };
 
-int lookup_node(const std::unordered_map<BitMask, int, BitMaskHash> &nodes,
-                const BitMask &mask) {
-    auto it = nodes.find(mask);
-    return it == nodes.end() ? -1 : it->second;
+struct TargetData {
+    BitRows unique_targets;
+    std::vector<int> target_weight;
+    std::unordered_map<BitMask, int, BitMaskHash> target_by_mask;
+};
+
+std::uint64_t splitmix64(std::uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+std::uint64_t mask_bloom_hash(const BitMask &m) {
+    std::uint64_t h = 0x243f6a8885a308d3ULL;
+    const std::uint32_t n = m.word_size();
+    const std::uint64_t *w = m.word_data();
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::uint64_t word = w[i];
+        if (word == 0) continue;
+        h = splitmix64(h ^ (word + static_cast<std::uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
+    }
+    return h;
+}
+
+std::pair<int, std::uint64_t> xor_popcount_and_hash(const BitMask &a, const BitMask &b) {
+    const std::uint32_t na = a.word_size();
+    const std::uint32_t nb = b.word_size();
+    const std::uint64_t *wa = a.word_data();
+    const std::uint64_t *wb = b.word_data();
+    const std::uint32_t common = std::min(na, nb);
+    int total = 0;
+    std::uint64_t h = 0x243f6a8885a308d3ULL;
+    for (std::uint32_t i = 0; i < common; ++i) {
+        const std::uint64_t word = wa[i] ^ wb[i];
+        if (word == 0) continue;
+        total += __builtin_popcountll(word);
+        h = splitmix64(h ^ (word + static_cast<std::uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
+    }
+    for (std::uint32_t i = common; i < na; ++i) {
+        const std::uint64_t word = wa[i];
+        if (word == 0) continue;
+        total += __builtin_popcountll(word);
+        h = splitmix64(h ^ (word + static_cast<std::uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
+    }
+    for (std::uint32_t i = common; i < nb; ++i) {
+        const std::uint64_t word = wb[i];
+        if (word == 0) continue;
+        total += __builtin_popcountll(word);
+        h = splitmix64(h ^ (word + static_cast<std::uint64_t>(i) * 0x9e3779b97f4a7c15ULL));
+    }
+    return {total, h};
 }
 
 void check_time(Deadline deadline) {
@@ -113,6 +162,7 @@ struct RankedCandidate {
     int reusable_min_hits = 0;
     double kraft_tax = 0.0;
     std::vector<std::uint64_t> feas_mask;
+    int bucket_idx = -1;
 
     // Lookahead metrics for bp / mw_sq
     bool solved_all = false;
@@ -132,6 +182,54 @@ struct CachedPair {
     std::vector<std::uint64_t> feas_mask;
     std::vector<int> multi_rep_targets;
 };
+
+struct StateSig {
+    std::uint64_t h_xor = 0;
+    std::uint64_t h_sum = 0;
+    std::size_t n_nodes = 0;
+    std::size_t n_active = 0;
+    int rem_terms = 0;
+    std::uint64_t rem_sum_sq = 0;
+
+    bool operator==(const StateSig &other) const {
+        return h_xor == other.h_xor && h_sum == other.h_sum && n_nodes == other.n_nodes &&
+               n_active == other.n_active && rem_terms == other.rem_terms &&
+               rem_sum_sq == other.rem_sum_sq;
+    }
+};
+
+struct StateSigHash {
+    std::size_t operator()(const StateSig &s) const {
+        std::uint64_t h = splitmix64(s.h_xor);
+        h ^= splitmix64(s.h_sum + 0x9e3779b97f4a7c15ULL);
+        h ^= splitmix64((static_cast<std::uint64_t>(s.n_nodes) << 32) ^
+                        static_cast<std::uint64_t>(s.n_active));
+        h ^= splitmix64((static_cast<std::uint64_t>(s.rem_terms) << 32) ^ s.rem_sum_sq);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct BeamScore {
+    int potential = 0;
+    int next_max_ew = 0;
+    int next_max_ew_count = 0;
+    std::uint64_t rem_sum_sq = 0;
+    int rem_terms = 0;
+    StateSig sig;
+    int job_idx = 0;
+};
+
+bool better_beam_score(const BeamScore &x, const BeamScore &y) {
+    if (x.potential != y.potential) return x.potential < y.potential;
+    if (x.next_max_ew != y.next_max_ew) return x.next_max_ew > y.next_max_ew;
+    if (x.next_max_ew_count != y.next_max_ew_count)
+        return x.next_max_ew_count > y.next_max_ew_count;
+    if (x.rem_sum_sq != y.rem_sum_sq) return x.rem_sum_sq < y.rem_sum_sq;
+    if (x.rem_terms != y.rem_terms) return x.rem_terms < y.rem_terms;
+    if (x.sig.h_xor != y.sig.h_xor) return x.sig.h_xor < y.sig.h_xor;
+    if (x.sig.h_sum != y.sig.h_sum) return x.sig.h_sum < y.sig.h_sum;
+    return x.job_idx < y.job_idx;
+}
 
 bool better_uber(const RankedCandidate &x, const RankedCandidate &y) {
     const bool xmin = x.min_sz_hits > 0;
@@ -186,30 +284,35 @@ class DxsetsState {
           half_budget_(budget_ >> 1),
           deadline_(deadline),
           use_index_(true) {
+        auto td = std::make_shared<TargetData>();
         std::unordered_map<BitMask, int, BitMaskHash> seen_target;
         for (const auto &row : targets) {
             if (row.count() < 2) continue;
             if (seen_target.count(row)) continue;
-            const int tid = static_cast<int>(unique_targets_.size());
+            const int tid = static_cast<int>(td->unique_targets.size());
             seen_target.emplace(row, tid);
-            unique_targets_.push_back(row);
-            target_weight_.push_back(row.count());
-            target_by_mask_.emplace(row, tid);
+            td->unique_targets.push_back(row);
+            td->target_weight.push_back(row.count());
+            td->target_by_mask.emplace(row, tid);
         }
+        targets_ = std::move(td);
 
-        const int T = static_cast<int>(unique_targets_.size());
+        const int T = static_cast<int>(targets_->unique_targets.size());
         words_ = (T + 63) / 64;
 
         nodes_.reserve(static_cast<std::size_t>(inputs) + 128);
         canonical_.reserve(static_cast<std::size_t>(inputs) + 128);
         node_weight_.reserve(static_cast<std::size_t>(inputs) + 128);
+        min_depth_of_weight_.assign(static_cast<std::size_t>(inputs) + 1,
+                                    std::numeric_limits<int>::max());
+        mask_bloom_.assign(kBloomWords, 0);
 
         for (int i = 0; i < inputs_; ++i) {
             BitMask m = BitMask::unit(i);
-            by_mask_.emplace(m, i);
+            insert_by_mask(m, i);
             push_node_record(std::move(m), 0, -1, -1);
         }
-        by_mask_.emplace(BitMask(), zero_node_);
+        insert_by_mask(BitMask(), zero_node_);
         push_node_record(BitMask(), 0, -1, -1);
 
         reps_.resize(T);
@@ -224,7 +327,7 @@ class DxsetsState {
         zero_in_dirty_list_.assign(T, 0);
 
         for (int t = 0; t < T; ++t) {
-            std::vector<int> base = mask_bits(unique_targets_[t]);
+            std::vector<int> base = mask_bits(targets_->unique_targets[t]);
             const std::uint64_t load = static_cast<std::uint64_t>(base.size());
             require(load <= budget_, "target exceeds Kraft depth budget");
             min_sz_[t] = static_cast<int>(base.size());
@@ -235,24 +338,36 @@ class DxsetsState {
         }
     }
 
+    DxsetsState(DxsetsState &&) = default;
+    DxsetsState &operator=(DxsetsState &&) = default;
+
     bool done() const { return active_.empty(); }
+
+    void drain_forced(bool randomize_ties, SeedRandom &rng) {
+        while (!active_.empty()) {
+            check_time(deadline_);
+            if (run_find_two(true, randomize_ties, rng)) continue;
+            if (run_zero_xor_reductions()) continue;
+            break;
+        }
+    }
 
     void solve(std::uint64_t seed) {
         SeedRandom rng(seed ? seed : 1);
         while (!active_.empty()) {
-            check_time(deadline_);
-
-            // Step A: Find_Two — complete any distance-2 target immediately,
-            // preferring the shallowest resulting gate depth.
-            if (run_find_two(true, seed != 0, rng)) continue;
-
-            // Step B: 0-XOR free reductions on targets touched since the last step.
-            if (run_zero_xor_reductions()) continue;
-
-            // Step C & D: Lazy bitset-column candidate selection + policy evaluation.
+            drain_forced(seed != 0, rng);
+            if (active_.empty()) break;
             RankedCandidate chosen = select_next_candidate(seed != 0, rng);
             add_node(chosen.left, chosen.right, true);
         }
+    }
+
+    DxsetsState clone_full() const {
+        require(parent_by_mask_ == nullptr && parent_bloom_ == nullptr,
+                "cannot full-clone a lightweight probe state");
+        DxsetsState copy(*this);
+        copy.clear_scratch();
+        return copy;
     }
 
     Circuit export_circuit_for(const BitRows &targets) const {
@@ -266,7 +381,7 @@ class DxsetsState {
         }
         circuit.outputs.reserve(targets.size());
         for (const auto &row : targets) {
-            const int id = lookup_node(by_mask_, row);
+            const int id = lookup_mask(row);
             require(id >= 0, "dxsets target missing from node store");
             circuit.outputs.push_back(id);
         }
@@ -274,7 +389,12 @@ class DxsetsState {
     }
 
   private:
+    static constexpr std::size_t kBloomWords = 8192; // 64 KB (524,288 bits)
+
     struct LightweightTag {};
+
+    DxsetsState(const DxsetsState &) = default;
+    DxsetsState &operator=(const DxsetsState &) = delete;
 
     DxsetsState(const DxsetsState &src, LightweightTag)
         : inputs_(src.inputs_),
@@ -284,23 +404,132 @@ class DxsetsState {
           half_budget_(src.half_budget_),
           deadline_(src.deadline_),
           use_index_(false),
+          endgame_active_(src.endgame_active_),
           words_(src.words_),
           nodes_(src.nodes_),
           canonical_(src.canonical_),
           node_weight_(src.node_weight_),
+          min_depth_of_weight_(src.min_depth_of_weight_),
           max_node_weight_(src.max_node_weight_),
           max_weight_at_or_below_(src.max_weight_at_or_below_),
-          by_mask_(src.by_mask_),
-          unique_targets_(src.unique_targets_),
-          target_weight_(src.target_weight_),
-          target_by_mask_(src.target_by_mask_),
+          parent_by_mask_(&src.by_mask_),
+          parent_bloom_(&src.mask_bloom_),
+          targets_(src.targets_),
           reps_(src.reps_),
           min_sz_(src.min_sz_),
           solved_(src.solved_),
           active_(src.active_),
-          active_pos_(src.active_pos_) {}
+          active_pos_(src.active_pos_) {
+        require(src.parent_by_mask_ == nullptr && src.parent_bloom_ == nullptr,
+                "cannot lightweight-clone an overlay state");
+    }
 
     DxsetsState clone_lightweight() const { return DxsetsState(*this, LightweightTag{}); }
+
+    void clear_scratch() {
+        probe_cnt_.clear();
+        probe_last_t_.clear();
+        probe_touched_.clear();
+        bucket_node_lists_.clear();
+        bucket_target_lists_.clear();
+        bucket_target_max_inc_.clear();
+        bucket_target_has_multi_rep_.clear();
+        bucket_touched_nodes_.clear();
+        bucket_touched_targets_.clear();
+        bucket_seen_.clear();
+        bucket_stamp_ = 0;
+    }
+
+    int effective_thresh() const {
+        if (endgame_active_ && options_.endgame_thresh >= 0)
+            return std::max(options_.thresh, options_.endgame_thresh);
+        return options_.thresh;
+    }
+
+    int effective_nstart() const {
+        if (endgame_active_ && options_.endgame_nstart >= 0)
+            return std::max(options_.nstart, options_.endgame_nstart);
+        return options_.nstart;
+    }
+
+    void maybe_activate_endgame(std::size_t total_pair_work) {
+        if (options_.endgame_work > 0 && !endgame_active_ &&
+            total_pair_work <= static_cast<std::size_t>(options_.endgame_work)) {
+            endgame_active_ = true;
+        }
+    }
+
+    void insert_by_mask(const BitMask &mask, int id) {
+        by_mask_[mask] = id;
+        const std::uint64_t h = mask_bloom_hash(mask);
+        if (parent_bloom_ != nullptr) {
+            overlay_bloom_ |= (std::uint64_t{1} << (h & 63)) |
+                              (std::uint64_t{1} << ((h >> 6) & 63));
+        } else {
+            const std::size_t b0 = static_cast<std::size_t>(h & 524287ULL);
+            const std::size_t b1 = static_cast<std::size_t>((h >> 19) & 524287ULL);
+            mask_bloom_[b0 >> 6] |= (std::uint64_t{1} << (b0 & 63));
+            mask_bloom_[b1 >> 6] |= (std::uint64_t{1} << (b1 & 63));
+        }
+    }
+
+    bool bloom_may_contain(std::uint64_t h) const {
+        if (parent_bloom_ != nullptr) {
+            const std::uint64_t ov =
+                (std::uint64_t{1} << (h & 63)) | (std::uint64_t{1} << ((h >> 6) & 63));
+            if ((overlay_bloom_ & ov) == ov) return true;
+            const std::size_t b0 = static_cast<std::size_t>(h & 524287ULL);
+            const std::size_t b1 = static_cast<std::size_t>((h >> 19) & 524287ULL);
+            const auto &pb = *parent_bloom_;
+            return ((pb[b0 >> 6] >> (b0 & 63)) & 1) != 0 &&
+                   ((pb[b1 >> 6] >> (b1 & 63)) & 1) != 0;
+        }
+        const std::size_t b0 = static_cast<std::size_t>(h & 524287ULL);
+        const std::size_t b1 = static_cast<std::size_t>((h >> 19) & 524287ULL);
+        return ((mask_bloom_[b0 >> 6] >> (b0 & 63)) & 1) != 0 &&
+               ((mask_bloom_[b1 >> 6] >> (b1 & 63)) & 1) != 0;
+    }
+
+    int lookup_mask_with_hash(const BitMask &m, std::uint64_t h) const {
+        if (!bloom_may_contain(h)) return -1;
+        if (!by_mask_.empty()) {
+            auto it = by_mask_.find(m);
+            if (it != by_mask_.end()) return it->second;
+        }
+        if (parent_by_mask_ != nullptr) {
+            auto pit = parent_by_mask_->find(m);
+            if (pit != parent_by_mask_->end()) return pit->second;
+        }
+        return -1;
+    }
+
+    int lookup_mask(const BitMask &m) const {
+        return lookup_mask_with_hash(m, mask_bloom_hash(m));
+    }
+
+    int lookup_xor_mask(const BitMask &a, const BitMask &b, std::uint64_t xor_h) const {
+        if (!bloom_may_contain(xor_h)) return -1;
+        const BitMask m = a ^ b;
+        if (!by_mask_.empty()) {
+            auto it = by_mask_.find(m);
+            if (it != by_mask_.end()) return it->second;
+        }
+        if (parent_by_mask_ != nullptr) {
+            auto pit = parent_by_mask_->find(m);
+            if (pit != parent_by_mask_->end()) return pit->second;
+        }
+        return -1;
+    }
+
+    std::uint32_t next_bucket_stamp(std::size_t needed) const {
+        if (bucket_seen_.size() < needed) bucket_seen_.assign(needed, 0);
+        ++bucket_stamp_;
+        if (bucket_stamp_ == 0) {
+            std::fill(bucket_seen_.begin(), bucket_seen_.end(), 0);
+            bucket_stamp_ = 1;
+        }
+        return bucket_stamp_;
+    }
 
     int inputs_ = 0;
     int zero_node_ = 0;
@@ -309,19 +538,23 @@ class DxsetsState {
     std::uint64_t half_budget_ = 0;
     Deadline deadline_;
     bool use_index_ = true;
+    bool endgame_active_ = false;
     int words_ = 0;
 
     std::vector<NodeRecord> nodes_;
     std::vector<char> canonical_;
     std::vector<int> node_weight_;
+    std::vector<int> min_depth_of_weight_;
     int max_node_weight_ = 0;
     std::array<int, 61> max_weight_at_or_below_{};
     std::vector<int> usable_nodes_;
     std::unordered_map<BitMask, int, BitMaskHash> by_mask_;
+    std::vector<std::uint64_t> mask_bloom_;
+    const std::unordered_map<BitMask, int, BitMaskHash> *parent_by_mask_ = nullptr;
+    const std::vector<std::uint64_t> *parent_bloom_ = nullptr;
+    std::uint64_t overlay_bloom_ = 0;
 
-    BitRows unique_targets_;
-    std::vector<int> target_weight_;
-    std::unordered_map<BitMask, int, BitMaskHash> target_by_mask_;
+    std::shared_ptr<const TargetData> targets_;
     std::vector<std::vector<Rep>> reps_;
     std::vector<int> min_sz_;
     std::vector<char> solved_;
@@ -352,9 +585,20 @@ class DxsetsState {
     mutable std::vector<int> probe_last_t_;
     mutable std::vector<int> probe_touched_;
 
+    mutable std::vector<std::vector<int>> bucket_node_lists_;
+    mutable std::vector<std::vector<int>> bucket_target_lists_;
+    mutable std::vector<std::uint64_t> bucket_target_max_inc_;
+    mutable std::vector<char> bucket_target_has_multi_rep_;
+    mutable std::vector<int> bucket_touched_nodes_;
+    mutable std::vector<int> bucket_touched_targets_;
+    mutable std::vector<std::uint32_t> bucket_seen_;
+    mutable std::uint32_t bucket_stamp_ = 0;
+
     void push_node_record(BitMask mask, int depth, int left, int right) {
         const int w = mask.count();
         max_node_weight_ = std::max(max_node_weight_, w);
+        if (w < static_cast<int>(min_depth_of_weight_.size()))
+            min_depth_of_weight_[w] = std::min(min_depth_of_weight_[w], depth);
         for (int d = depth; d <= options_.max_depth; ++d) {
             auto &mw = max_weight_at_or_below_[static_cast<std::size_t>(d)];
             mw = std::max(mw, w);
@@ -534,7 +778,9 @@ class DxsetsState {
         terms.reserve(raw_terms.size());
         for (int u : raw_terms) {
             if (u < 0 || u == zero_node_ || nodes_[u].mask.empty()) continue;
-            terms.push_back(by_mask_.at(nodes_[u].mask));
+            const int cu = canonical_[u] ? u : lookup_mask(nodes_[u].mask);
+            require(cu >= 0, "dxsets node missing canonical entry");
+            terms.push_back(cu);
         }
         std::sort(terms.begin(), terms.end());
         std::size_t write = 0;
@@ -561,7 +807,8 @@ class DxsetsState {
         }
 
         const int sz = static_cast<int>(terms.size());
-        if (sz > min_sz_[t] + options_.thresh) return false;
+        const int eff_thresh = effective_thresh();
+        if (sz > min_sz_[t] + eff_thresh) return false;
 
         bool min_set_changed = false;
         if (sz < min_sz_[t]) {
@@ -570,7 +817,7 @@ class DxsetsState {
             vec.erase(std::remove_if(vec.begin(), vec.end(),
                                      [&](const Rep &r) {
                                          return static_cast<int>(r.terms.size()) >
-                                                min_sz_[t] + options_.thresh;
+                                                min_sz_[t] + eff_thresh;
                                      }),
                       vec.end());
             min_set_changed = true;
@@ -668,35 +915,39 @@ class DxsetsState {
         }
     }
 
+  public:
     int add_node(int a, int b, bool run_nstart_residual) {
         BitMask mask = nodes_[a].mask ^ nodes_[b].mask;
         if (mask.empty()) return -1;
         const int d_new = 1 + std::max(nodes_[a].depth, nodes_[b].depth);
         require(d_new <= options_.max_depth, "dxsets node exceeded max_depth");
 
-        int id = lookup_node(by_mask_, mask);
+        int id = lookup_mask(mask);
         bool newly_created = false;
         int superseded = -1;
         if (id < 0 || d_new < nodes_[id].depth) {
             superseded = id;
             id = static_cast<int>(nodes_.size());
             if (superseded >= 0) canonical_[superseded] = 0;
-            by_mask_[mask] = id;
+            insert_by_mask(mask, id);
             push_node_record(mask, d_new, a, b);
             newly_created = true;
         }
 
         // Update A: exact target completion.
-        auto target_it = target_by_mask_.find(mask);
-        if (target_it != target_by_mask_.end()) {
+        auto target_it = targets_->target_by_mask.find(mask);
+        if (target_it != targets_->target_by_mask.end()) {
             const int t = target_it->second;
             if (!solved_[t]) mark_solved(t, id);
         }
 
+        const int eff_thresh = effective_thresh();
+        const int eff_nstart = effective_nstart();
+
         // Update B1: upgrade superseded references in-place.
         if (superseded >= 0) {
             const std::vector<int> sup_targets =
-                (use_index_ && options_.thresh == 0) ? targets_in_column(superseded) : active_;
+                (use_index_ && eff_thresh == 0) ? targets_in_column(superseded) : active_;
             for (int t : sup_targets)
                 upgrade_superseded_in_target(t, superseded, id, d_new);
         }
@@ -704,7 +955,7 @@ class DxsetsState {
         // Update B2: direct (a, b) -> id substitution.
         {
             const std::vector<int> direct_targets =
-                (use_index_ && options_.thresh == 0) ? targets_in_intersection(a, b) : active_;
+                (use_index_ && eff_thresh == 0) ? targets_in_intersection(a, b) : active_;
             for (int t : direct_targets) {
                 if (solved_[t]) continue;
                 const std::vector<Rep> rep_snap = reps_[t];
@@ -735,7 +986,7 @@ class DxsetsState {
                     if (b0 < inputs_ && b1 < inputs_ &&
                         !(b0 == a && b1 == b) && !(b0 == b && b1 == a)) {
                         const std::vector<int> alt2_targets =
-                            (use_index_ && options_.thresh == 0)
+                            (use_index_ && eff_thresh == 0)
                                 ? targets_in_intersection(b0, b1)
                                 : active_;
                         for (int t : alt2_targets) {
@@ -774,8 +1025,9 @@ class DxsetsState {
                         for (; git != rep.terms.end(); ++git) {
                             const int g = *git;
                             if (std::abs(node_weight_[g] - mask_w) > max_rep_w) continue;
-                            if (xor_popcount(nodes_[g].mask, mask) > max_rep_w) continue;
-                            const int other = lookup_node(by_mask_, nodes_[g].mask ^ mask);
+                            const auto xph = xor_popcount_and_hash(nodes_[g].mask, mask);
+                            if (xph.first > max_rep_w) continue;
+                            const int other = lookup_xor_mask(nodes_[g].mask, mask, xph.second);
                             if (other < 0 || other == g) continue;
                             if (other > inputs_ && g > other) continue;
                             if ((g == a && other == b) || (g == b && other == a)) continue;
@@ -806,23 +1058,22 @@ class DxsetsState {
             // Exact 2-node Find_Two hash lookup (always enabled, including probes).
             for (int t : active_snap) {
                 if (solved_[t]) continue;
-                if (target_weight_[t] > max_u_w + mask_w) continue;
-                const int pc1 = xor_popcount(unique_targets_[t], mask);
-                if (pc1 > max_u_w) continue;
-                const BitMask rem1 = unique_targets_[t] ^ mask;
-                const int u = lookup_node(by_mask_, rem1);
+                if (std::abs(targets_->target_weight[t] - mask_w) > max_u_w) continue;
+                const auto xph1 = xor_popcount_and_hash(targets_->unique_targets[t], mask);
+                if (xph1.first > max_u_w) continue;
+                const int u = lookup_xor_mask(targets_->unique_targets[t], mask, xph1.second);
                 if (u >= 0 && u != id) {
                     const std::uint64_t wu = kraft_weight(nodes_[u].depth, options_.max_depth);
                     if (wu <= slack1) normalize_and_insert(t, {id, u}, true);
                 }
             }
 
-            if (run_nstart_residual && options_.nstart >= 1) {
+            if (run_nstart_residual && eff_nstart >= 1) {
                 for (int t : active_snap) {
                     if (solved_[t]) continue;
-                    const BitMask rem1 = unique_targets_[t] ^ mask;
+                    const BitMask rem1 = targets_->unique_targets[t] ^ mask;
                     const int pc1 = rem1.count();
-                    if (1 + pc1 <= min_sz_[t] + options_.thresh &&
+                    if (1 + pc1 <= min_sz_[t] + eff_thresh &&
                         static_cast<std::uint64_t>(pc1) <= slack1) {
                         std::vector<int> cand = mask_bits(rem1);
                         cand.push_back(id);
@@ -836,7 +1087,7 @@ class DxsetsState {
                         int cur_pc = pc1;
                         for (int step = 0; step < 6 && cur_pc >= 2 && cur_load < budget_; ++step) {
                             if (cur_pc <= max_node_weight_) {
-                                const int w_exact = lookup_node(by_mask_, cur_rem);
+                                const int w_exact = lookup_mask(cur_rem);
                                 if (w_exact >= 0) {
                                     const std::uint64_t we =
                                         kraft_weight(nodes_[w_exact].depth, options_.max_depth);
@@ -873,7 +1124,7 @@ class DxsetsState {
                             cur_load += kraft_weight(best_depth, options_.max_depth);
                             cur_pc = best_pc;
                             if (static_cast<int>(chosen.size()) + cur_pc <=
-                                min_sz_[t] + options_.thresh) {
+                                min_sz_[t] + eff_thresh) {
                                 std::vector<int> cand = chosen;
                                 std::vector<int> tail = mask_bits(cur_rem);
                                 cand.insert(cand.end(), tail.begin(), tail.end());
@@ -885,7 +1136,7 @@ class DxsetsState {
                 }
             }
 
-            if (run_nstart_residual && options_.nstart >= 2) {
+            if (run_nstart_residual && eff_nstart >= 2) {
                 for (int s1 : usable_nodes_) {
                     if (!canonical_[s1] || s1 == id) continue;
                     check_time(deadline_);
@@ -893,30 +1144,38 @@ class DxsetsState {
                     if (w1 >= slack1) continue;
                     const std::uint64_t l2 = w_id + w1;
                     const std::uint64_t slack2 = budget_ - l2;
+                    const int max_w2 = max_weight_for_slack(slack2);
                     const BitMask m2 = mask ^ nodes_[s1].mask;
                     if (m2.empty()) continue;
                     const int m2_w = m2.count();
 
                     for (int t : active_snap) {
                         if (solved_[t]) continue;
-                        const int diff2 = std::abs(target_weight_[t] - m2_w);
+                        const int diff2 = std::abs(targets_->target_weight[t] - m2_w);
                         const bool maybe_sparse =
                             (static_cast<std::uint64_t>(diff2) <= slack2 &&
-                             2 + diff2 <= min_sz_[t] + options_.thresh);
+                             2 + diff2 <= min_sz_[t] + eff_thresh);
                         const bool maybe_lookup =
-                            (min_sz_[t] + options_.thresh >= 3 && diff2 <= max_node_weight_);
+                            (min_sz_[t] + eff_thresh >= 3 && diff2 <= max_w2);
                         if (!maybe_sparse && !maybe_lookup) continue;
 
-                        const int pc2 = xor_popcount(unique_targets_[t], m2);
+                        const auto xph2 =
+                            xor_popcount_and_hash(targets_->unique_targets[t], m2);
+                        const int pc2 = xph2.first;
                         const bool want_sparse =
                             (static_cast<std::uint64_t>(pc2) <= slack2 &&
-                             2 + pc2 <= min_sz_[t] + options_.thresh);
+                             2 + pc2 <= min_sz_[t] + eff_thresh);
+                        const int md2 = pc2 < static_cast<int>(min_depth_of_weight_.size())
+                                            ? min_depth_of_weight_[pc2]
+                                            : std::numeric_limits<int>::max();
                         const bool want_lookup =
-                            (min_sz_[t] + options_.thresh >= 3 && pc2 >= 2 &&
-                             pc2 <= max_node_weight_);
+                            (min_sz_[t] + eff_thresh >= 3 && pc2 >= 2 && pc2 <= max_w2 &&
+                             md2 <= options_.max_depth &&
+                             kraft_weight_of_depth(md2) <= slack2 &&
+                             bloom_may_contain(xph2.second));
                         if (!want_sparse && !want_lookup) continue;
 
-                        const BitMask rem2 = unique_targets_[t] ^ m2;
+                        const BitMask rem2 = targets_->unique_targets[t] ^ m2;
                         if (want_sparse) {
                             std::vector<int> cand = mask_bits(rem2);
                             cand.push_back(id);
@@ -924,7 +1183,7 @@ class DxsetsState {
                             normalize_and_insert(t, std::move(cand), true);
                         }
                         if (!solved_[t] && want_lookup) {
-                            const int u = lookup_node(by_mask_, rem2);
+                            const int u = lookup_mask_with_hash(rem2, xph2.second);
                             if (u >= 0 && u != id && u != s1 &&
                                 kraft_weight(nodes_[u].depth, options_.max_depth) <= slack2) {
                                 normalize_and_insert(t, {id, s1, u}, true);
@@ -934,7 +1193,7 @@ class DxsetsState {
                 }
             }
 
-            if (run_nstart_residual && options_.nstart >= 3) {
+            if (run_nstart_residual && eff_nstart >= 3) {
                 const std::size_t nu = usable_nodes_.size();
                 for (std::size_t i1 = 0; i1 < nu; ++i1) {
                     const int s1 = usable_nodes_[i1];
@@ -954,30 +1213,38 @@ class DxsetsState {
                         if (w2 >= slack2) continue;
                         const std::uint64_t l3 = l2 + w2;
                         const std::uint64_t slack3 = budget_ - l3;
+                        const int max_w3 = max_weight_for_slack(slack3);
                         const BitMask m3 = m2 ^ nodes_[s2].mask;
                         if (m3.empty()) continue;
                         const int m3_w = m3.count();
 
                         for (int t : active_snap) {
                             if (solved_[t]) continue;
-                            const int diff3 = std::abs(target_weight_[t] - m3_w);
+                            const int diff3 = std::abs(targets_->target_weight[t] - m3_w);
                             const bool maybe_sparse =
                                 (static_cast<std::uint64_t>(diff3) <= slack3 &&
-                                 3 + diff3 <= min_sz_[t] + options_.thresh);
+                                 3 + diff3 <= min_sz_[t] + eff_thresh);
                             const bool maybe_lookup =
-                                (min_sz_[t] + options_.thresh >= 4 && diff3 <= max_node_weight_);
+                                (min_sz_[t] + eff_thresh >= 4 && diff3 <= max_w3);
                             if (!maybe_sparse && !maybe_lookup) continue;
 
-                            const int pc3 = xor_popcount(unique_targets_[t], m3);
+                            const auto xph3 =
+                                xor_popcount_and_hash(targets_->unique_targets[t], m3);
+                            const int pc3 = xph3.first;
                             const bool want_sparse =
                                 (static_cast<std::uint64_t>(pc3) <= slack3 &&
-                                 3 + pc3 <= min_sz_[t] + options_.thresh);
+                                 3 + pc3 <= min_sz_[t] + eff_thresh);
+                            const int md3 = pc3 < static_cast<int>(min_depth_of_weight_.size())
+                                                ? min_depth_of_weight_[pc3]
+                                                : std::numeric_limits<int>::max();
                             const bool want_lookup =
-                                (min_sz_[t] + options_.thresh >= 4 && pc3 >= 2 &&
-                                 pc3 <= max_node_weight_);
+                                (min_sz_[t] + eff_thresh >= 4 && pc3 >= 2 && pc3 <= max_w3 &&
+                                 md3 <= options_.max_depth &&
+                                 kraft_weight_of_depth(md3) <= slack3 &&
+                                 bloom_may_contain(xph3.second));
                             if (!want_sparse && !want_lookup) continue;
 
-                            const BitMask rem3 = unique_targets_[t] ^ m3;
+                            const BitMask rem3 = targets_->unique_targets[t] ^ m3;
                             if (want_sparse) {
                                 std::vector<int> cand = mask_bits(rem3);
                                 cand.push_back(id);
@@ -986,7 +1253,7 @@ class DxsetsState {
                                 normalize_and_insert(t, std::move(cand), true);
                             }
                             if (!solved_[t] && want_lookup) {
-                                const int u = lookup_node(by_mask_, rem3);
+                                const int u = lookup_mask_with_hash(rem3, xph3.second);
                                 if (u >= 0 && u != id && u != s1 && u != s2 &&
                                     kraft_weight(nodes_[u].depth, options_.max_depth) <= slack3) {
                                     normalize_and_insert(t, {id, s1, s2, u}, true);
@@ -1002,6 +1269,8 @@ class DxsetsState {
         }
         return id;
     }
+
+  private:
 
     bool run_find_two(bool run_nstart_residual, bool randomize_ties, SeedRandom &rng) {
         struct TwoMove {
@@ -1067,7 +1336,13 @@ class DxsetsState {
                         for (std::size_t j = i + 1; j < rep.terms.size(); ++j) {
                             const int v = rep.terms[j];
                             const int d_uv = 1 + std::max(nodes_[u].depth, nodes_[v].depth);
-                            const int e = lookup_node(by_mask_, nodes_[u].mask ^ nodes_[v].mask);
+                            const int max_e_w = max_weight_at_or_below_[static_cast<std::size_t>(
+                                std::min(d_uv, options_.max_depth))];
+                            if (std::abs(node_weight_[u] - node_weight_[v]) > max_e_w) continue;
+                            const auto xph = xor_popcount_and_hash(nodes_[u].mask, nodes_[v].mask);
+                            if (xph.first > max_e_w) continue;
+                            const int e =
+                                lookup_xor_mask(nodes_[u].mask, nodes_[v].mask, xph.second);
                             if (e < 0 || nodes_[e].depth > d_uv) continue;
                             std::vector<int> next;
                             next.reserve(rep.terms.size() - 1);
@@ -1090,7 +1365,13 @@ class DxsetsState {
                         for (int v : rep.terms) {
                             if (v == u) continue;
                             const int d_uv = 1 + std::max(nodes_[u].depth, nodes_[v].depth);
-                            const int e = lookup_node(by_mask_, nodes_[u].mask ^ nodes_[v].mask);
+                            const int max_e_w = max_weight_at_or_below_[static_cast<std::size_t>(
+                                std::min(d_uv, options_.max_depth))];
+                            if (std::abs(node_weight_[u] - node_weight_[v]) > max_e_w) continue;
+                            const auto xph = xor_popcount_and_hash(nodes_[u].mask, nodes_[v].mask);
+                            if (xph.first > max_e_w) continue;
+                            const int e =
+                                lookup_xor_mask(nodes_[u].mask, nodes_[v].mask, xph.second);
                             if (e < 0 || nodes_[e].depth > d_uv) continue;
                             std::vector<int> next;
                             next.reserve(rep.terms.size() - 1);
@@ -1461,8 +1742,8 @@ class DxsetsState {
         }
 
         // 1. Exact target completion or shallower producer upgrade.
-        if (target_by_mask_.count(mask)) return true;
-        const int existing = lookup_node(by_mask_, mask);
+        if (targets_->target_by_mask.count(mask)) return true;
+        const int existing = lookup_mask(mask);
         if (existing >= 0 && nodes_[existing].depth > rc.depth) return true;
 
         // 2. Active size-3 target inside S_mask triggers Find_Two cascade.
@@ -1476,7 +1757,7 @@ class DxsetsState {
         }
 
         // 3. When thresh > 0, check if (ca, cb) matches any non-min rep outside S_mask.
-        if (options_.thresh > 0) {
+        if (effective_thresh() > 0) {
             for (int t : active_) {
                 if ((rc.feas_mask[t >> 6] >> (t & 63)) & 1) continue;
                 for (const auto &rep : reps_[t]) {
@@ -1495,11 +1776,10 @@ class DxsetsState {
         const int mask_w = mask.count();
         const int max_u_w = max_weight_for_slack(slack1);
         for (int t : active_) {
-            if (target_weight_[t] > max_u_w + mask_w) continue;
-            const int pc1 = xor_popcount(unique_targets_[t], mask);
-            if (pc1 > max_u_w) continue;
-            const BitMask rem1 = unique_targets_[t] ^ mask;
-            const int u = lookup_node(by_mask_, rem1);
+            if (std::abs(targets_->target_weight[t] - mask_w) > max_u_w) continue;
+            const auto xph = xor_popcount_and_hash(targets_->unique_targets[t], mask);
+            if (xph.first > max_u_w) continue;
+            const int u = lookup_xor_mask(targets_->unique_targets[t], mask, xph.second);
             if (u >= 0 && kraft_weight_of(u) <= slack1) return true;
         }
 
@@ -1520,8 +1800,9 @@ class DxsetsState {
             for (int g = inputs_ + 1; g < n_nodes; ++g) {
                 if (col_pop_[g] == 0) continue;
                 if (std::abs(node_weight_[g] - mask_w) > max_rep_w) continue;
-                if (xor_popcount(nodes_[g].mask, mask) > max_rep_w) continue;
-                const int other = lookup_node(by_mask_, nodes_[g].mask ^ mask);
+                const auto xph = xor_popcount_and_hash(nodes_[g].mask, mask);
+                if (xph.first > max_rep_w) continue;
+                const int other = lookup_xor_mask(nodes_[g].mask, mask, xph.second);
                 if (other < 0 || other == g || col_pop_[other] == 0) continue;
                 if ((g == ca && other == cb) || (g == cb && other == ca)) continue;
                 for (int w = 0; w < words_; ++w) {
@@ -1747,7 +2028,64 @@ class DxsetsState {
         }
     }
 
-    void probe_mwsq_differential(RankedCandidate &rc, ExistingCache &cache, int max_ew) const {
+    struct BucketIndexGuard {
+        const DxsetsState &state;
+
+        BucketIndexGuard(const DxsetsState &st, const std::vector<CachedPair> &bucket)
+            : state(st) {
+            const int n_nodes = static_cast<int>(state.nodes_.size());
+            const int n_targets = static_cast<int>(state.targets_->unique_targets.size());
+            if (static_cast<int>(state.bucket_node_lists_.size()) < n_nodes)
+                state.bucket_node_lists_.resize(static_cast<std::size_t>(n_nodes));
+            if (static_cast<int>(state.bucket_target_lists_.size()) < n_targets) {
+                state.bucket_target_lists_.resize(static_cast<std::size_t>(n_targets));
+                state.bucket_target_max_inc_.resize(static_cast<std::size_t>(n_targets), 0);
+                state.bucket_target_has_multi_rep_.resize(static_cast<std::size_t>(n_targets), 0);
+            }
+            for (int idx = 0; idx < static_cast<int>(bucket.size()); ++idx) {
+                const CachedPair &cp = bucket[static_cast<std::size_t>(idx)];
+                auto add_node_ref = [&](int u) {
+                    auto &lst = state.bucket_node_lists_[static_cast<std::size_t>(u)];
+                    if (lst.empty()) state.bucket_touched_nodes_.push_back(u);
+                    lst.push_back(idx);
+                };
+                add_node_ref(cp.left);
+                add_node_ref(cp.right);
+                for (int w = 0; w < state.words_; ++w) {
+                    std::uint64_t bits = cp.feas_mask[static_cast<std::size_t>(w)];
+                    while (bits) {
+                        const int t = (w << 6) + __builtin_ctzll(bits);
+                        bits &= bits - 1;
+                        auto &lst = state.bucket_target_lists_[static_cast<std::size_t>(t)];
+                        if (lst.empty()) state.bucket_touched_targets_.push_back(t);
+                        lst.push_back(idx);
+                        if (cp.inc > state.bucket_target_max_inc_[static_cast<std::size_t>(t)])
+                            state.bucket_target_max_inc_[static_cast<std::size_t>(t)] = cp.inc;
+                        if (state.target_only_min_idx_[static_cast<std::size_t>(t)] < 0)
+                            state.bucket_target_has_multi_rep_[static_cast<std::size_t>(t)] = 1;
+                    }
+                }
+            }
+        }
+
+        ~BucketIndexGuard() {
+            for (int u : state.bucket_touched_nodes_)
+                state.bucket_node_lists_[static_cast<std::size_t>(u)].clear();
+            state.bucket_touched_nodes_.clear();
+            for (int t : state.bucket_touched_targets_) {
+                state.bucket_target_lists_[static_cast<std::size_t>(t)].clear();
+                state.bucket_target_max_inc_[static_cast<std::size_t>(t)] = 0;
+                state.bucket_target_has_multi_rep_[static_cast<std::size_t>(t)] = 0;
+            }
+            state.bucket_touched_targets_.clear();
+        }
+
+        BucketIndexGuard(const BucketIndexGuard &) = delete;
+        BucketIndexGuard &operator=(const BucketIndexGuard &) = delete;
+    };
+
+    void probe_mwsq_differential(RankedCandidate &rc, ExistingCache &cache, int max_ew,
+                                 bool use_bucket_index) const {
         const BitMask mask = nodes_[rc.left].mask ^ nodes_[rc.right].mask;
         if (probe_triggers_fallback(rc, mask)) {
             probe_fallback(rc);
@@ -1823,6 +2161,79 @@ class DxsetsState {
                 }
             }
             probe_touched_.clear();
+        }
+
+        // Fast exact lvl == max_ew survival check via inverted BucketIndex.
+        if (use_bucket_index && rc.bucket_idx >= 0 &&
+            static_cast<std::size_t>(max_ew) < cache.by_ew.size()) {
+            const auto &bucket = cache.by_ew[static_cast<std::size_t>(max_ew)];
+            const std::uint32_t stamp = next_bucket_stamp(bucket.size());
+            bucket_seen_[static_cast<std::size_t>(rc.bucket_idx)] = stamp;
+            int dropped = 0;
+
+            auto mark_shared_drops = [&](int node) {
+                if (static_cast<std::size_t>(node) >= bucket_node_lists_.size()) return;
+                for (int idx : bucket_node_lists_[static_cast<std::size_t>(node)]) {
+                    if (bucket_seen_[static_cast<std::size_t>(idx)] == stamp) continue;
+                    const auto &ep = bucket[static_cast<std::size_t>(idx)];
+                    bool overlaps = false;
+                    for (int w = 0; w < words_; ++w) {
+                        if ((ep.feas_mask[w] & rc.feas_mask[w]) != 0) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (overlaps) {
+                        bucket_seen_[static_cast<std::size_t>(idx)] = stamp;
+                        ++dropped;
+                    }
+                }
+            };
+            mark_shared_drops(ca);
+            mark_shared_drops(cb);
+
+            for (int w = 0; w < words_; ++w) {
+                std::uint64_t bits = rc.feas_mask[w];
+                while (bits) {
+                    const int t = (w << 6) + __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    if (static_cast<std::size_t>(t) >= bucket_target_lists_.size()) continue;
+                    const auto &tlist = bucket_target_lists_[static_cast<std::size_t>(t)];
+                    if (tlist.empty()) continue;
+                    const int only_idx = target_only_min_idx_[t];
+                    const bool is_multi =
+                        (only_idx < 0) ||
+                        (bucket_target_has_multi_rep_[static_cast<std::size_t>(t)] != 0);
+                    const std::uint64_t post_load =
+                        is_multi ? 0 : (reps_[t][only_idx].load + inc_cand);
+                    const bool tight =
+                        is_multi ||
+                        (inc_cand > 0 &&
+                         bucket_target_max_inc_[static_cast<std::size_t>(t)] >
+                             budget_ - post_load);
+                    if (!tight) continue;
+                    for (int idx : tlist) {
+                        if (bucket_seen_[static_cast<std::size_t>(idx)] == stamp) continue;
+                        const auto &ep = bucket[static_cast<std::size_t>(idx)];
+                        const bool survives_t =
+                            (only_idx >= 0)
+                                ? (ep.inc <= budget_ - post_load)
+                                : post_rep_contains(reps_[t], min_sz_[t], ca, cb, ep.left,
+                                                    ep.right, inc_cand, ep.inc, budget_);
+                        if (!survives_t) {
+                            bucket_seen_[static_cast<std::size_t>(idx)] = stamp;
+                            ++dropped;
+                        }
+                    }
+                }
+            }
+
+            const int surviving = static_cast<int>(bucket.size()) - 1 - dropped;
+            if (surviving > 0 || best_ew == max_ew) {
+                rc.next_max_ew = max_ew;
+                rc.next_max_ew_count = surviving + (best_ew == max_ew ? best_cnt : 0);
+                return;
+            }
         }
 
         // Phase 2: existing pairs scanned descending by level from cache.
@@ -2021,10 +2432,9 @@ class DxsetsState {
         return out;
     }
 
-    RankedCandidate select_next_candidate(bool randomize, SeedRandom &rng) {
-        const std::size_t sample_k =
-            randomize && options_.top_k > 1 ? static_cast<std::size_t>(options_.top_k) : 1;
+    std::vector<RankedCandidate> rank_candidates(std::size_t sample_k) {
         const MinSummary ms = summarize_min_targets();
+        maybe_activate_endgame(ms.total_pair_work);
 
         auto sort_mwsq_probed = [](std::vector<RankedCandidate> &vec) {
             std::sort(vec.begin(), vec.end(),
@@ -2056,7 +2466,8 @@ class DxsetsState {
         };
 
         std::vector<RankedCandidate> ranked;
-        if (ms.total_pair_work <= 8192) {
+        if (ms.total_pair_work <= 8192 &&
+            (options_.policy != "mw_sq" || nodes_.size() <= 512 || ms.total_pair_work <= 512)) {
             std::vector<RankedCandidate> cands = collect_candidates_mask_grouped(ms);
             if (options_.policy == "uber") {
                 std::sort(cands.begin(), cands.end(), better_uber);
@@ -2072,7 +2483,10 @@ class DxsetsState {
                     if (c.ew == max_ew) tied.push_back(std::move(c));
                 std::sort(tied.begin(), tied.end(), better_mwsq_tie);
                 if (max_ew > 1 && tied.size() > 1) {
-                    if (tied.size() > 32) tied.resize(32);
+                    if (options_.mwsq_tie_limit > 0 &&
+                        tied.size() > static_cast<std::size_t>(options_.mwsq_tie_limit)) {
+                        tied.resize(static_cast<std::size_t>(options_.mwsq_tie_limit));
+                    }
                     for (auto &c : tied) {
                         check_time(deadline_);
                         probe_fallback(c);
@@ -2122,15 +2536,22 @@ class DxsetsState {
                 const auto &bucket = cache.by_ew[static_cast<std::size_t>(max_ew)];
                 std::vector<RankedCandidate> tied;
                 tied.reserve(bucket.size());
-                for (const auto &cp : bucket) {
-                    tied.push_back(eval_pair(cp.left, cp.right, cp.depth, ms.min_mask));
+                for (std::size_t idx = 0; idx < bucket.size(); ++idx) {
+                    const auto &cp = bucket[idx];
+                    RankedCandidate rc = eval_pair(cp.left, cp.right, cp.depth, ms.min_mask);
+                    rc.bucket_idx = static_cast<int>(idx);
+                    tied.push_back(std::move(rc));
                 }
                 std::sort(tied.begin(), tied.end(), better_mwsq_tie);
                 if (tied.size() > 1) {
-                    if (tied.size() > 32) tied.resize(32);
+                    if (options_.mwsq_tie_limit > 0 &&
+                        tied.size() > static_cast<std::size_t>(options_.mwsq_tie_limit)) {
+                        tied.resize(static_cast<std::size_t>(options_.mwsq_tie_limit));
+                    }
+                    BucketIndexGuard bguard(*this, bucket);
                     for (auto &c : tied) {
                         check_time(deadline_);
-                        probe_mwsq_differential(c, cache, max_ew);
+                        probe_mwsq_differential(c, cache, max_ew, true);
                     }
                     sort_mwsq_probed(tied);
                 }
@@ -2194,6 +2615,14 @@ class DxsetsState {
         }
 
         require(!ranked.empty(), "dxsets candidate set unexpectedly empty");
+        return ranked;
+    }
+
+  public:
+    RankedCandidate select_next_candidate(bool randomize, SeedRandom &rng) {
+        const std::size_t sample_k =
+            randomize && options_.top_k > 1 ? static_cast<std::size_t>(options_.top_k) : 1;
+        std::vector<RankedCandidate> ranked = rank_candidates(sample_k);
         if (!randomize || options_.top_k <= 1 || ranked.size() <= 1) return ranked.front();
 
         const std::size_t k =
@@ -2210,7 +2639,452 @@ class DxsetsState {
         }
         return ranked[best_idx];
     }
+
+    std::vector<RankedCandidate> select_beam_branches(std::size_t max_branches, bool randomize,
+                                                      SeedRandom &rng) {
+        const std::size_t need_k =
+            max_branches <= 1
+                ? (randomize && options_.top_k > 1 ? static_cast<std::size_t>(options_.top_k) : 1)
+                : std::max<std::size_t>(static_cast<std::size_t>(options_.top_k),
+                                        max_branches * 4);
+        std::vector<RankedCandidate> ranked = rank_candidates(need_k);
+
+        std::vector<RankedCandidate> out;
+        if (max_branches == 0 || ranked.empty()) return out;
+        out.reserve(std::min(max_branches, ranked.size()));
+
+        auto conflicts_with = [](const RankedCandidate &a, const RankedCandidate &b) {
+            if (a.left == b.left || a.left == b.right ||
+                a.right == b.left || a.right == b.right) {
+                return true;
+            }
+            const std::size_t n = std::min(a.feas_mask.size(), b.feas_mask.size());
+            for (std::size_t w = 0; w < n; ++w) {
+                if ((a.feas_mask[w] & b.feas_mask[w]) != 0) return true;
+            }
+            return false;
+        };
+
+        if (!randomize || options_.top_k <= 1 || ranked.size() <= 1) {
+            out.push_back(ranked.front());
+            std::vector<char> used(ranked.size(), 0);
+            used[0] = 1;
+            for (std::size_t i = 1; i < ranked.size() && out.size() < max_branches; ++i) {
+                if (!used[i] && conflicts_with(ranked[i], ranked[0])) {
+                    used[i] = 1;
+                    out.push_back(ranked[i]);
+                }
+            }
+            for (std::size_t i = 1; i < ranked.size() && out.size() < max_branches; ++i) {
+                if (!used[i]) {
+                    used[i] = 1;
+                    out.push_back(ranked[i]);
+                }
+            }
+            return out;
+        }
+
+        const std::size_t top_pool =
+            std::min<std::size_t>(ranked.size(), static_cast<std::size_t>(options_.top_k));
+        const std::size_t window = std::min<std::size_t>(ranked.size(), need_k);
+        std::vector<std::pair<double, std::size_t>> order;
+        order.reserve(window);
+        for (std::size_t i = 0; i < window; ++i) {
+            const double u = (static_cast<double>(rng.below(1048576)) + 0.5) / 1048576.0;
+            const double key = std::log1p(static_cast<double>(i)) + std::log(-std::log(u));
+            order.emplace_back(key, i);
+        }
+        std::size_t anchor_idx = 0;
+        for (std::size_t i = 1; i < top_pool; ++i) {
+            if (order[i].first < order[anchor_idx].first) anchor_idx = i;
+        }
+        std::vector<char> used(window, 0);
+        used[anchor_idx] = 1;
+        out.push_back(ranked[anchor_idx]);
+
+        std::sort(order.begin(), order.end());
+        for (const auto &kv : order) {
+            if (out.size() >= max_branches) break;
+            const std::size_t idx = kv.second;
+            if (!used[idx] && conflicts_with(ranked[idx], ranked[anchor_idx])) {
+                used[idx] = 1;
+                out.push_back(ranked[idx]);
+            }
+        }
+        for (const auto &kv : order) {
+            if (out.size() >= max_branches) break;
+            const std::size_t idx = kv.second;
+            if (!used[idx]) {
+                used[idx] = 1;
+                out.push_back(ranked[idx]);
+            }
+        }
+        return out;
+    }
+
+    StateSig state_signature(int &out_rem_terms, std::uint64_t &out_rem_sum_sq) const {
+        out_rem_terms = 0;
+        out_rem_sum_sq = 0;
+        for (int t : active_) {
+            const int r = min_sz_[t] - 1;
+            out_rem_terms += r;
+            out_rem_sum_sq += static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(r);
+        }
+        StateSig sig;
+        for (int i = inputs_ + 1; i < static_cast<int>(nodes_.size()); ++i) {
+            const std::uint64_t item = splitmix64(
+                mask_bloom_hash(nodes_[i].mask) ^
+                (static_cast<std::uint64_t>(nodes_[i].depth) * 0xbf58476d1ce4e5b9ULL));
+            sig.h_xor ^= item;
+            sig.h_sum += item;
+        }
+        sig.n_nodes = nodes_.size();
+        sig.n_active = active_.size();
+        sig.rem_terms = out_rem_terms;
+        sig.rem_sum_sq = out_rem_sum_sq;
+        return sig;
+    }
+
+    BeamScore compute_beam_score(int job_idx) {
+        BeamScore bs;
+        bs.job_idx = job_idx;
+        bs.sig = state_signature(bs.rem_terms, bs.rem_sum_sq);
+        const int gates = static_cast<int>(nodes_.size()) - inputs_ - 1;
+        bs.potential = gates + bs.rem_terms;
+        if (options_.policy == "mw_sq" && !active_.empty()) {
+            flush_dirty_columns();
+            const MinSummary ms = summarize_min_targets();
+            ExistingCache cache(*this, ms);
+            bs.next_max_ew = cache.find_max_ew();
+            bs.next_max_ew_count =
+                (bs.next_max_ew >= 2 &&
+                 static_cast<std::size_t>(bs.next_max_ew) < cache.by_ew.size())
+                    ? static_cast<int>(cache.by_ew[static_cast<std::size_t>(bs.next_max_ew)].size())
+                    : 0;
+            cache.restore_pq();
+        }
+        return bs;
+    }
+
+    void check_bucket_parity_on_step(bool require_pq_path) {
+        const MinSummary ms = summarize_min_targets();
+        maybe_activate_endgame(ms.total_pair_work);
+        if (!require_pq_path && ms.total_pair_work <= 8192 &&
+            (nodes_.size() <= 512 || ms.total_pair_work <= 512)) {
+            return;
+        }
+        flush_dirty_columns();
+        ExistingCache cache(*this, ms);
+        const int max_ew = cache.find_max_ew();
+        if (max_ew <= 1) {
+            cache.restore_pq();
+            return;
+        }
+        const auto &bucket = cache.by_ew[static_cast<std::size_t>(max_ew)];
+        std::vector<RankedCandidate> tied;
+        tied.reserve(bucket.size());
+        for (std::size_t idx = 0; idx < bucket.size(); ++idx) {
+            const auto &cp = bucket[idx];
+            RankedCandidate rc = eval_pair(cp.left, cp.right, cp.depth, ms.min_mask);
+            rc.bucket_idx = static_cast<int>(idx);
+            tied.push_back(std::move(rc));
+        }
+        std::sort(tied.begin(), tied.end(), better_mwsq_tie);
+        if (tied.size() > 1) {
+            if (options_.mwsq_tie_limit > 0 &&
+                tied.size() > static_cast<std::size_t>(options_.mwsq_tie_limit)) {
+                tied.resize(static_cast<std::size_t>(options_.mwsq_tie_limit));
+            }
+            {
+                BucketIndexGuard bguard(*this, bucket);
+                for (const auto &orig : tied) {
+                    check_time(deadline_);
+                    RankedCandidate c_fast = orig;
+                    RankedCandidate c_slow = orig;
+                    probe_mwsq_differential(c_fast, cache, max_ew, true);
+                    probe_mwsq_differential(c_slow, cache, max_ew, false);
+                    require(c_fast.solved_all == c_slow.solved_all &&
+                                c_fast.solved_count == c_slow.solved_count &&
+                                c_fast.next_max_ew == c_slow.next_max_ew &&
+                                c_fast.next_max_ew_count == c_slow.next_max_ew_count,
+                            "BucketIndex fast path mismatch vs unindexed Phase 2");
+                    const BitMask m = nodes_[orig.left].mask ^ nodes_[orig.right].mask;
+                    if (!probe_triggers_fallback(orig, m) && nodes_.size() <= 512 &&
+                        active_pair_work() > 12000) {
+                        RankedCandidate c_fb = orig;
+                        probe_fallback(c_fb);
+                        require(c_fast.next_max_ew == c_fb.next_max_ew &&
+                                    c_fast.next_max_ew_count == c_fb.next_max_ew_count,
+                                "probe_mwsq_differential mismatch vs full probe_fallback");
+                    }
+                }
+            }
+        }
+        cache.restore_pq();
+    }
 };
+
+Circuit finalize_dxsets_circuit(Circuit circuit, const BitRows &targets,
+                                const DxsetsOptions &options, Deadline deadline) {
+    circuit.verify(targets);
+    require(depth_profile(circuit).depth <= options.max_depth,
+            "dxsets circuit exceeded depth limit");
+    circuit = rebalanced(circuit, deadline);
+    if (options.rewrite_trials > 0) {
+        circuit = rewrite_depth_gates(circuit, targets, options.max_depth,
+                                      options.rewrite_trials, deadline);
+        circuit = rebalanced(circuit, deadline);
+    }
+    circuit = circuit.pruned();
+    circuit.verify(targets);
+    require(depth_profile(circuit).depth <= options.max_depth,
+            "dxsets final circuit exceeded depth limit");
+    return circuit;
+}
+
+std::map<int, Circuit> run_beam_restart(const BitRows &targets, int inputs,
+                                        const DxsetsOptions &options, Deadline deadline,
+                                        int restart_idx, int inner_threads) {
+    const std::uint64_t run_seed =
+        restart_idx == 0
+            ? 0
+            : (options.seed + static_cast<std::uint64_t>(restart_idx) * 0x9e3779b97f4a7c15ULL);
+    const bool randomize = (run_seed != 0);
+
+    std::map<int, Circuit> best_raw_by_depth;
+    auto record_verified = [&](Circuit circuit) {
+        circuit.verify(targets);
+        int depth = depth_profile(circuit).depth;
+        require(depth <= options.max_depth, "dxsets circuit exceeded depth limit");
+        try {
+            circuit = rebalanced(circuit, deadline).pruned();
+            circuit.verify(targets);
+            depth = depth_profile(circuit).depth;
+            require(depth <= options.max_depth, "dxsets rebalanced circuit exceeded depth limit");
+        } catch (const SearchDeadlineExceeded &) {
+        }
+        auto it = best_raw_by_depth.find(depth);
+        if (it == best_raw_by_depth.end() || circuit.cost() < it->second.cost())
+            best_raw_by_depth[depth] = std::move(circuit);
+    };
+
+    struct BeamJob {
+        std::size_t parent_idx = 0;
+        RankedCandidate choice;
+        std::uint64_t step_seed = 0;
+    };
+
+    struct BeamOutcome {
+        bool valid = false;
+        bool completed = false;
+        Circuit circuit;
+        BeamScore score;
+        std::optional<DxsetsState> state;
+    };
+
+    std::vector<DxsetsState> beam;
+    try {
+        check_time(deadline);
+        DxsetsState root(targets, inputs, options, deadline);
+        SeedRandom init_rng(run_seed ? run_seed : 1);
+        root.drain_forced(randomize, init_rng);
+        if (root.done()) {
+            record_verified(root.export_circuit_for(targets));
+        } else {
+            beam.push_back(std::move(root));
+        }
+
+        std::uint64_t round_idx = 0;
+        while (!beam.empty()) {
+            check_time(deadline);
+
+            // Step A: choose commutation-aware branches per active beam state.
+            std::vector<std::vector<RankedCandidate>> parent_branches(beam.size());
+            if (inner_threads <= 1 || beam.size() <= 1) {
+                for (std::size_t b = 0; b < beam.size(); ++b) {
+                    check_time(deadline);
+                    const std::uint64_t bseed =
+                        randomize
+                            ? ((run_seed ^ splitmix64((round_idx << 32) | (b + 1))) | 1ULL)
+                            : 0;
+                    SeedRandom branch_rng(bseed ? bseed : 1);
+                    parent_branches[b] = beam[b].select_beam_branches(
+                        static_cast<std::size_t>(options.branch_width), randomize, branch_rng);
+                }
+            } else {
+                const int workers = std::min<int>(inner_threads, static_cast<int>(beam.size()));
+                std::atomic<std::size_t> next_b{0};
+                std::atomic<bool> timed_out{false};
+                std::exception_ptr first_error;
+                std::mutex err_mtx;
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<std::size_t>(workers));
+                for (int w = 0; w < workers; ++w) {
+                    pool.emplace_back([&]() {
+                        try {
+                            for (;;) {
+                                if (timed_out.load(std::memory_order_relaxed)) break;
+                                const std::size_t b = next_b.fetch_add(1);
+                                if (b >= beam.size()) break;
+                                check_time(deadline);
+                                const std::uint64_t bseed =
+                                    randomize
+                                        ? ((run_seed ^
+                                            splitmix64((round_idx << 32) | (b + 1))) |
+                                           1ULL)
+                                        : 0;
+                                SeedRandom branch_rng(bseed ? bseed : 1);
+                                parent_branches[b] = beam[b].select_beam_branches(
+                                    static_cast<std::size_t>(options.branch_width), randomize,
+                                    branch_rng);
+                            }
+                        } catch (const SearchDeadlineExceeded &) {
+                            timed_out.store(true, std::memory_order_relaxed);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(err_mtx);
+                            if (!first_error) first_error = std::current_exception();
+                        }
+                    });
+                }
+                for (auto &t : pool) t.join();
+                if (first_error) std::rethrow_exception(first_error);
+                if (timed_out.load()) throw SearchDeadlineExceeded();
+            }
+
+            std::vector<BeamJob> jobs;
+            for (std::size_t b = 0; b < beam.size(); ++b) {
+                for (auto &cand : parent_branches[b]) {
+                    BeamJob job;
+                    job.parent_idx = b;
+                    job.choice = std::move(cand);
+                    const std::size_t j_idx = jobs.size();
+                    job.step_seed =
+                        randomize
+                            ? ((run_seed ^
+                                splitmix64(((round_idx + 0x10000ULL) << 32) | (j_idx + 1))) |
+                               1ULL)
+                            : 0;
+                    jobs.push_back(std::move(job));
+                }
+            }
+
+            // Step B: execute beam_stride decision steps per job and score endpoints.
+            std::vector<BeamOutcome> outcomes(jobs.size());
+            auto exec_job = [&](std::size_t job_idx) {
+                check_time(deadline);
+                DxsetsState child = beam[jobs[job_idx].parent_idx].clone_full();
+                const std::uint64_t jseed = jobs[job_idx].step_seed;
+                SeedRandom rng(jseed ? jseed : 1);
+                child.add_node(jobs[job_idx].choice.left, jobs[job_idx].choice.right, true);
+                for (int s = 1; s < options.beam_stride && !child.done(); ++s) {
+                    child.drain_forced(randomize, rng);
+                    if (child.done()) break;
+                    RankedCandidate next_cand = child.select_next_candidate(randomize, rng);
+                    child.add_node(next_cand.left, next_cand.right, true);
+                }
+                child.drain_forced(randomize, rng);
+                BeamOutcome out;
+                out.valid = true;
+                if (child.done()) {
+                    out.completed = true;
+                    out.circuit = child.export_circuit_for(targets);
+                } else {
+                    out.score = child.compute_beam_score(static_cast<int>(job_idx));
+                    out.state = std::move(child);
+                }
+                outcomes[job_idx] = std::move(out);
+            };
+
+            bool round_timed_out = false;
+            if (inner_threads <= 1 || jobs.size() <= 1) {
+                try {
+                    for (std::size_t j = 0; j < jobs.size(); ++j) exec_job(j);
+                } catch (const SearchDeadlineExceeded &) {
+                    round_timed_out = true;
+                }
+            } else {
+                const int workers = std::min<int>(inner_threads, static_cast<int>(jobs.size()));
+                std::atomic<std::size_t> next_j{0};
+                std::atomic<bool> timed_out{false};
+                std::exception_ptr first_error;
+                std::mutex err_mtx;
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<std::size_t>(workers));
+                for (int w = 0; w < workers; ++w) {
+                    pool.emplace_back([&]() {
+                        try {
+                            for (;;) {
+                                if (timed_out.load(std::memory_order_relaxed)) break;
+                                const std::size_t j = next_j.fetch_add(1);
+                                if (j >= jobs.size()) break;
+                                exec_job(j);
+                            }
+                        } catch (const SearchDeadlineExceeded &) {
+                            timed_out.store(true, std::memory_order_relaxed);
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(err_mtx);
+                            if (!first_error) first_error = std::current_exception();
+                        }
+                    });
+                }
+                for (auto &t : pool) t.join();
+                if (first_error) std::rethrow_exception(first_error);
+                round_timed_out = timed_out.load();
+            }
+
+            // Step C: harvest completed circuits and deduplicate active beam states.
+            std::vector<std::size_t> active_indices;
+            active_indices.reserve(outcomes.size());
+            for (std::size_t j = 0; j < outcomes.size(); ++j) {
+                auto &out = outcomes[j];
+                if (!out.valid) continue;
+                if (out.completed) {
+                    record_verified(std::move(out.circuit));
+                } else if (!round_timed_out && out.state.has_value()) {
+                    active_indices.push_back(j);
+                }
+            }
+            if (round_timed_out) break;
+
+            std::sort(active_indices.begin(), active_indices.end(),
+                      [&](std::size_t a, std::size_t b) {
+                          return better_beam_score(outcomes[a].score, outcomes[b].score);
+                      });
+
+            std::vector<DxsetsState> next_beam;
+            next_beam.reserve(static_cast<std::size_t>(options.beam_width));
+            std::unordered_set<StateSig, StateSigHash> seen_sigs;
+            seen_sigs.reserve(active_indices.size());
+            for (std::size_t j : active_indices) {
+                auto &out = outcomes[j];
+                if (!seen_sigs.insert(out.score.sig).second) continue;
+                next_beam.push_back(std::move(*out.state));
+                if (next_beam.size() >= static_cast<std::size_t>(options.beam_width)) break;
+            }
+            beam = std::move(next_beam);
+            outcomes.clear();
+            ++round_idx;
+        }
+    } catch (const SearchDeadlineExceeded &) {
+    }
+
+    if (best_raw_by_depth.empty()) return {};
+    if (options.rewrite_trials <= 0) return best_raw_by_depth;
+
+    std::map<int, Circuit> final_by_depth;
+    for (const auto &entry : best_raw_by_depth) {
+        Circuit finalized = entry.second;
+        try {
+            finalized = finalize_dxsets_circuit(entry.second, targets, options, deadline);
+        } catch (const SearchDeadlineExceeded &) {
+        }
+        const int d = depth_profile(finalized).depth;
+        auto it = final_by_depth.find(d);
+        if (it == final_by_depth.end() || finalized.cost() < it->second.cost())
+            final_by_depth[d] = std::move(finalized);
+    }
+    return final_by_depth;
+}
 
 } // namespace
 
@@ -2225,6 +3099,14 @@ DxsetsResult synthesize_dxsets(const BitRows &targets, int inputs,
     require(options.top_k >= 1, "dxsets top_k must be positive");
     require(options.rewrite_trials >= 0, "dxsets rewrite_trials must be nonnegative");
     require(options.threads >= 1, "dxsets threads must be positive");
+    require(options.mwsq_tie_limit >= 0, "dxsets mwsq_tie_limit must be nonnegative");
+    require(options.endgame_work >= 0, "dxsets endgame_work must be nonnegative");
+    require(options.endgame_thresh >= -1, "dxsets endgame_thresh must be >= -1");
+    require(options.endgame_nstart >= -1 && options.endgame_nstart <= 3,
+            "dxsets endgame_nstart must be in [-1,3]");
+    require(options.beam_width >= 1, "dxsets beam_width must be positive");
+    require(options.branch_width >= 1, "dxsets branch_width must be positive");
+    require(options.beam_stride >= 1, "dxsets beam_stride must be positive");
     require(options.policy == "uber" || options.policy == "uber_shallow" ||
                 options.policy == "bp" || options.policy == "mw_sq",
             "dxsets unknown policy: " + options.policy);
@@ -2251,73 +3133,117 @@ DxsetsResult synthesize_dxsets(const BitRows &targets, int inputs,
     }
 
     const int attempts = options.restarts;
-    const int workers = std::min(options.threads, attempts);
-    std::vector<std::optional<Circuit>> finished(static_cast<std::size_t>(attempts));
-    std::atomic<int> next_idx{0};
-    std::exception_ptr first_error;
-    std::mutex error_mutex;
+    if (options.beam_width > 1) {
+        const int inner_threads = (attempts < options.threads) ? options.threads : 1;
+        const int outer_workers =
+            (inner_threads > 1) ? 1 : std::min(options.threads, attempts);
+        std::vector<std::map<int, Circuit>> finished(static_cast<std::size_t>(attempts));
+        std::atomic<int> next_idx{0};
+        std::exception_ptr first_error;
+        std::mutex error_mutex;
 
-    auto run_one = [&](int idx) {
-        check_time(deadline);
-        DxsetsState state(targets, inputs, options, deadline);
-        const std::uint64_t run_seed =
-            idx == 0 ? 0 : (options.seed + static_cast<std::uint64_t>(idx) * 0x9e3779b97f4a7c15ULL);
-        if (!state.done()) state.solve(run_seed);
-        Circuit circuit = state.export_circuit_for(targets);
-        circuit.verify(targets);
-        require(depth_profile(circuit).depth <= options.max_depth,
-                "dxsets circuit exceeded depth limit");
-        circuit = rebalanced(circuit, deadline);
-        if (options.rewrite_trials > 0) {
-            circuit = rewrite_depth_gates(circuit, targets, options.max_depth,
-                                          options.rewrite_trials, deadline);
-            circuit = rebalanced(circuit, deadline);
+        if (outer_workers <= 1) {
+            for (int idx = 0; idx < attempts; ++idx) {
+                finished[static_cast<std::size_t>(idx)] =
+                    run_beam_restart(targets, inputs, options, deadline, idx, inner_threads);
+                if (deadline != Deadline::max() &&
+                    std::chrono::steady_clock::now() >= deadline) {
+                    break;
+                }
+            }
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<std::size_t>(outer_workers));
+            for (int w = 0; w < outer_workers; ++w) {
+                pool.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            const int idx = next_idx.fetch_add(1);
+                            if (idx >= attempts) break;
+                            finished[static_cast<std::size_t>(idx)] = run_beam_restart(
+                                targets, inputs, options, deadline, idx, inner_threads);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(error_mutex);
+                        if (!first_error) first_error = std::current_exception();
+                    }
+                });
+            }
+            for (auto &t : pool) t.join();
+            if (first_error) std::rethrow_exception(first_error);
         }
-        circuit = circuit.pruned();
-        circuit.verify(targets);
-        require(depth_profile(circuit).depth <= options.max_depth,
-                "dxsets final circuit exceeded depth limit");
-        finished[static_cast<std::size_t>(idx)] = std::move(circuit);
-    };
 
-    if (workers <= 1) {
         for (int idx = 0; idx < attempts; ++idx) {
-            try {
-                run_one(idx);
-            } catch (const SearchDeadlineExceeded &) {
-                break;
+            const auto &m = finished[static_cast<std::size_t>(idx)];
+            if (m.empty()) continue;
+            ++result.restarts_completed;
+            for (const auto &kv : m) {
+                const int d = kv.first;
+                const Circuit &c = kv.second;
+                auto it = result.best_by_depth.find(d);
+                if (it == result.best_by_depth.end() || c.cost() < it->second.cost())
+                    result.best_by_depth[d] = c;
             }
         }
     } else {
-        std::vector<std::thread> pool;
-        pool.reserve(static_cast<std::size_t>(workers));
-        for (int w = 0; w < workers; ++w) {
-            pool.emplace_back([&]() {
-                try {
-                    for (;;) {
-                        const int idx = next_idx.fetch_add(1);
-                        if (idx >= attempts) break;
-                        run_one(idx);
-                    }
-                } catch (const SearchDeadlineExceeded &) {
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(error_mutex);
-                    if (!first_error) first_error = std::current_exception();
-                }
-            });
-        }
-        for (auto &t : pool) t.join();
-        if (first_error) std::rethrow_exception(first_error);
-    }
+        const int workers = std::min(options.threads, attempts);
+        std::vector<std::optional<Circuit>> finished(static_cast<std::size_t>(attempts));
+        std::atomic<int> next_idx{0};
+        std::exception_ptr first_error;
+        std::mutex error_mutex;
 
-    for (int idx = 0; idx < attempts; ++idx) {
-        if (!finished[static_cast<std::size_t>(idx)].has_value()) continue;
-        ++result.restarts_completed;
-        const Circuit &c = *finished[static_cast<std::size_t>(idx)];
-        const int d = depth_profile(c).depth;
-        auto it = result.best_by_depth.find(d);
-        if (it == result.best_by_depth.end() || c.cost() < it->second.cost())
-            result.best_by_depth[d] = c;
+        auto run_one = [&](int idx) {
+            check_time(deadline);
+            DxsetsState state(targets, inputs, options, deadline);
+            const std::uint64_t run_seed =
+                idx == 0
+                    ? 0
+                    : (options.seed + static_cast<std::uint64_t>(idx) * 0x9e3779b97f4a7c15ULL);
+            if (!state.done()) state.solve(run_seed);
+            finished[static_cast<std::size_t>(idx)] =
+                finalize_dxsets_circuit(state.export_circuit_for(targets), targets, options,
+                                        deadline);
+        };
+
+        if (workers <= 1) {
+            for (int idx = 0; idx < attempts; ++idx) {
+                try {
+                    run_one(idx);
+                } catch (const SearchDeadlineExceeded &) {
+                    break;
+                }
+            }
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<std::size_t>(workers));
+            for (int w = 0; w < workers; ++w) {
+                pool.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            const int idx = next_idx.fetch_add(1);
+                            if (idx >= attempts) break;
+                            run_one(idx);
+                        }
+                    } catch (const SearchDeadlineExceeded &) {
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lock(error_mutex);
+                        if (!first_error) first_error = std::current_exception();
+                    }
+                });
+            }
+            for (auto &t : pool) t.join();
+            if (first_error) std::rethrow_exception(first_error);
+        }
+
+        for (int idx = 0; idx < attempts; ++idx) {
+            if (!finished[static_cast<std::size_t>(idx)].has_value()) continue;
+            ++result.restarts_completed;
+            const Circuit &c = *finished[static_cast<std::size_t>(idx)];
+            const int d = depth_profile(c).depth;
+            auto it = result.best_by_depth.find(d);
+            if (it == result.best_by_depth.end() || c.cost() < it->second.cost())
+                result.best_by_depth[d] = c;
+        }
     }
 
     if (result.best_by_depth.empty()) {
@@ -2335,6 +3261,24 @@ DxsetsResult synthesize_dxsets(const BitRows &targets, int inputs,
     result.best = best_it->second;
     result.status = "verified";
     return result;
+}
+
+void verify_dxsets_bucket_index_parity(const BitRows &targets, int inputs,
+                                       const DxsetsOptions &options) {
+    require(options.policy == "mw_sq", "bucket parity check requires mw_sq policy");
+    DxsetsState state(targets, inputs, options, options.deadline);
+    SeedRandom rng(options.seed ? options.seed : 1);
+    while (!state.done()) {
+        state.drain_forced(options.seed != 0, rng);
+        if (state.done()) break;
+        state.check_bucket_parity_on_step(true);
+        RankedCandidate chosen = state.select_next_candidate(options.seed != 0, rng);
+        state.add_node(chosen.left, chosen.right, true);
+    }
+    Circuit circuit = state.export_circuit_for(targets);
+    circuit.verify(targets);
+    require(depth_profile(circuit).depth <= options.max_depth,
+            "bucket parity circuit exceeded depth limit");
 }
 
 } // namespace xd
